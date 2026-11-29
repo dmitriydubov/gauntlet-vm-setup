@@ -399,7 +399,7 @@ with open(os.path.join(review_root, "PROMPT.txt"), "w", encoding="utf-8") as f:
 q = shlex.quote
 if engine in ("fable", "opus"):
     cont = " -c" if resume == "1" else ""
-    cmd = f"exec claude --model {q(model)} --effort {q(effort)} --setting-sources user --add-dir {q(review_root)} --disallowedTools Edit Write MultiEdit NotebookEdit {q('Bash(git push*)')} {q('Bash(git commit*)')} {q('Bash(git rebase*)')} {q('Bash(git reset*)')} {q('Bash(gh pr merge*)')}{cont}"
+    cmd = f"exec claude --model {q(model)} --effort {q(effort)} --setting-sources user --add-dir {q(review_root)} --disallowedTools Edit Write NotebookEdit {q('Bash(git push*)')} {q('Bash(git commit*)')} {q('Bash(git rebase*)')} {q('Bash(git reset*)')} {q('Bash(gh pr merge*)')}{cont}"
 elif engine == "astra":
     tail = " resume --last" if resume == "1" else ""
     cfg_eff = 'model_reasoning_effort="' + effort + '"'
