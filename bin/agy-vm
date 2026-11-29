@@ -1,0 +1,1212 @@
+#!/usr/bin/env zsh
+# Host controller on macOS for isolated Antigravity + Gauntlet VM (agy-gauntlet)
+set -euo pipefail
+
+SCRIPT_DIR="${0:A:h}"
+REPO_ROOT="${SCRIPT_DIR:h}"
+VM_NAME="${AGY_VM_NAME:-agy-gauntlet}"
+VM_YAML="${AGY_VM_YAML:-${REPO_ROOT}/agy-gauntlet.lima.yaml}"
+DEFAULT_OWNER="${AGY_DEFAULT_OWNER:-dmitriydubov}"
+DEFAULT_REPO="${AGY_DEFAULT_REPO:-rvl-online}"
+
+# Enforce empty interactive start for executor sessions (step / claude-exec / codex-exec)
+reject_cli_prompt_args() {
+  local subcmd="$1"
+  shift
+  local expect_value="false"
+  for arg in "$@"; do
+    if [ "$expect_value" = "true" ]; then
+      expect_value="false"
+      continue
+    fi
+    case "$arg" in
+      -r|--resume|--conversation)
+        expect_value="true"
+        ;;
+      -c|--continue)
+        ;;
+      -p|--print|--prompt|--prompt-file|-p=*|--print=*|--prompt=*|--prompt-file=*)
+        echo "Ошибка (${subcmd}): сессия исполнителя всегда открывается пустой (интерактивно, без передачи промпта аргументом CLI)." >&2
+        echo "Запустите команду без '${arg}' и вставьте промпт координатора вручную в открывшееся окно." >&2
+        exit 1
+        ;;
+      -*)
+        ;;
+      *)
+        echo "Ошибка (${subcmd}): передача промпта позиционным аргументом '${arg}' запрещена — окно исполнителя всегда открывается пустым." >&2
+        echo "Запустите команду без текста промпта и вставьте его вручную в открывшуюся сессию." >&2
+        exit 1
+        ;;
+    esac
+  done
+}
+
+normalize_model() {
+  case "$1" in
+    carbon) echo "gemini-4-carbon" ;;
+    neon)   echo "gemini-4-neon" ;;
+    argon)  echo "gemini-4-argon" ;;
+    *)      echo "$1" ;;
+  esac
+}
+
+normalize_claude_model() {
+  case "$1" in
+    opus|sonnet|haiku|fable|claude-*) echo "$1" ;;
+    *)                                echo "$1" ;;
+  esac
+}
+
+normalize_codex_model() {
+  case "$1" in
+    astra) echo "gpt-6.2-astra" ;;
+    sol)   echo "gpt-6.2-sol" ;;
+    *)     echo "$1" ;;
+  esac
+}
+
+ensure_vm_running() {
+  local st
+  st="$(limactl list "$VM_NAME" --format '{{.Status}}' 2>/dev/null || true)"
+  if [ -z "$st" ]; then
+    echo "Ошибка: VM '$VM_NAME' не создана. Запустите провижининг или 'limactl start --name=$VM_NAME $VM_YAML'." >&2
+    exit 1
+  fi
+  if [ "$st" != "Running" ]; then
+    echo "==> VM '$VM_NAME' сейчас в статусе '$st', запускаем..."
+    cmd_start
+  fi
+}
+
+vm_exec_user() {
+  local target_user="$1"
+  shift
+  local b64
+  b64="$(printf '%s' "$*" | base64 | tr -d '\r\n')"
+  limactl shell --workdir / "$VM_NAME" sudo -iu "$target_user" bash -lc "eval \"\$(printf '%s' '${b64}' | base64 -d)\""
+}
+
+vm_tty_run_user() {
+  local target_user="$1"
+  shift
+  local b64
+  b64="$(printf '%s' "$*" | base64 | tr -d '\r\n')"
+  limactl shell --tty --workdir / "$VM_NAME" sudo -iu "$target_user" bash -lc "eval \"\$(printf '%s' '${b64}' | base64 -d)\""
+}
+
+vm_tty_user() {
+  local target_user="$1"
+  shift
+  local b64
+  b64="$(printf '%s' "$*" | base64 | tr -d '\r\n')"
+  exec limactl shell --tty --workdir / "$VM_NAME" sudo -iu "$target_user" bash -lc "eval \"\$(printf '%s' '${b64}' | base64 -d)\""
+}
+
+cmd_start() {
+  local docker_st
+  docker_st="$(limactl list docker --format '{{.Status}}' 2>/dev/null || true)"
+  if [ "$docker_st" = "Running" ]; then
+    echo "==> Останавливаем фоновый Lima-инстанс 'docker' для освобождения RAM..."
+    limactl stop docker
+  fi
+  local st
+  st="$(limactl list "$VM_NAME" --format '{{.Status}}' 2>/dev/null || true)"
+  if [ "$st" = "Running" ]; then
+    echo "==> VM '$VM_NAME' уже запущена."
+  else
+    echo "==> Запуск VM '$VM_NAME'..."
+    limactl start "$VM_NAME"
+  fi
+  vm_exec_user agy-coord '/usr/local/bin/agy-unlock-keyring'
+  vm_exec_user agy-exec '/usr/local/bin/agy-unlock-keyring'
+  echo "==> VM '$VM_NAME' готова к работе."
+}
+
+cmd_stop() {
+  echo "==> Остановка VM '$VM_NAME'..."
+  limactl stop "$VM_NAME"
+}
+
+cmd_status() {
+  echo "=== Lima instances ==="
+  limactl list
+  local st
+  st="$(limactl list "$VM_NAME" --format '{{.Status}}' 2>/dev/null || true)"
+  if [ "$st" = "Running" ]; then
+    echo ""
+    echo "=== VM resources & Docker ==="
+    limactl shell --workdir / "$VM_NAME" bash -lc 'free -h && echo "---" && df -h / && echo "---" && sudo docker info --format "Docker {{.ServerVersion}} | CgroupDriver={{.CgroupDriver}} | Containers={{.ContainersRunning}}/{{.Containers}}"'
+    for u in agy-coord agy-exec; do
+      echo ""
+      echo "=== User: $u ==="
+      vm_exec_user "$u" '
+        echo "agy:    $(agy --version)"
+        echo "claude: $(claude --version 2>/dev/null || echo not-installed) | $(claude auth status 2>/dev/null | jq -r "\"loggedIn=\\(.loggedIn) (\\(.authMethod))\"" 2>/dev/null || echo unknown)"
+        _grok_auth="none"
+        if [ -n "${XAI_API_KEY:-}" ]; then _grok_auth="keyring(XAI_API_KEY)"; elif find ~/.grok -maxdepth 2 -type f ! -name "config.toml" 2>/dev/null | grep -q .; then _grok_auth="~/.grok"; fi
+        echo "grok:   $(grok --version 2>/dev/null || echo not-installed) | auth=${_grok_auth}"
+        _codex_ver="$(codex --version 2>/dev/null || echo not-installed)"
+        _codex_auth="$(codex login status 2>&1 | head -n 1 | tr -d "\r" || true)"
+        [ -z "$_codex_auth" ] && _codex_auth="unknown"
+        echo "codex:  ${_codex_ver} | ${_codex_auth}"
+        gh auth status 2>&1 | sed -E "s/(gh[pousr]_[A-Za-z0-9_]{4})[A-Za-z0-9_]+/\1****/g" || true
+        echo "tmux sessions:"
+        tmux ls 2>/dev/null || echo "  (нет активных tmux-сессий)"
+      '
+    done
+  fi
+}
+
+cmd_init() {
+  ensure_vm_running
+  local slug="${1:-${DEFAULT_OWNER}/${DEFAULT_REPO}}"
+  if [[ "$slug" != */* ]]; then
+    slug="${DEFAULT_OWNER}/${slug}"
+  fi
+  local repo="${slug##*/}"
+
+  echo "==> [1/2] Инициализация $slug в контуре координатора (agy-coord)..."
+  vm_exec_user agy-coord "
+    set -euo pipefail
+    BASE=\"\$HOME/projects/${repo}\"
+    COORD_DIR=\"\$BASE/coordinator\"
+    PLAN_DIR=\"\$BASE/plan\"
+    mkdir -p \"\$PLAN_DIR/precheck\"
+
+    if [ ! -d \"\$COORD_DIR/.git\" ]; then
+      gh repo clone '${slug}' \"\$COORD_DIR\"
+    else
+      git -C \"\$COORD_DIR\" fetch --prune origin
+    fi
+
+    if [ ! -f \"\$PLAN_DIR/plan.md\" ]; then
+      cat <<PLAN > \"\$PLAN_DIR/plan.md\"
+# План серии: ${slug}
+
+- Репозиторий: \`${slug}\`
+- Рабочая копия координатора: \`\$COORD_DIR\`
+- Каталог пред-проверки: \`\$PLAN_DIR/precheck\`
+PLAN
+    fi
+
+    /usr/local/bin/agy-trust '${repo}'
+
+    if [ -f \"\$COORD_DIR/gauntlet/hooks/host_sizing.py\" ]; then
+      mkdir -p \"\$HOME/.config/gauntlet\"
+      chmod 0700 \"\$HOME/.config/gauntlet\"
+      python3 -I \"\$COORD_DIR/gauntlet/hooks/host_sizing.py\" --project-dir \"\$COORD_DIR\" --emit-properties --target-layer user --profile safe > \"\$HOME/.config/gauntlet/host.properties.tmp\"
+      chmod 0600 \"\$HOME/.config/gauntlet/host.properties.tmp\"
+      mv \"\$HOME/.config/gauntlet/host.properties.tmp\" \"\$HOME/.config/gauntlet/host.properties\"
+      echo '--> [agy-coord] Сформирован ~/.config/gauntlet/host.properties (0600)'
+    fi
+
+    if [ -f \"\$COORD_DIR/gauntlet/adapters/antigravity/agy_hooks.py\" ]; then
+      env -u GAUNTLET_GUARD python3 -I \"\$COORD_DIR/gauntlet/adapters/antigravity/agy_hooks.py\" selftest \"\$COORD_DIR\"
+    fi
+    if [ -f \"\$COORD_DIR/.agents/hooks.json\" ]; then
+      echo 'Проверка /hooks в coordinator:'
+      (cd \"\$COORD_DIR\" && agy -p '/hooks')
+    fi
+
+    # Прогрев кэша зависимостей Gradle для быстрого старта карточек и проверок координатора
+    INIT_G=\"\$(mktemp /tmp/agy-warm-XXXXXX.gradle)\"
+    cat <<'GW_EOF' > \"\$INIT_G\"
+allprojects {
+    tasks.register(\"agyWarmDependencies\") {
+        notCompatibleWithConfigurationCache(\"one-off dependency cache warmup\")
+        doLast {
+            buildscript.configurations.findAll { it.canBeResolved }.each { cfg ->
+                try { cfg.files } catch (Throwable ignored) {}
+            }
+            configurations.findAll { it.canBeResolved }.each { cfg ->
+                try { cfg.files } catch (Throwable ignored) {}
+            }
+        }
+    }
+}
+GW_EOF
+    while IFS= read -r -d '' gw; do
+      mod_dir=\"\$(dirname \"\$gw\")\"
+      echo \"--> [agy-coord] Прогрев кэша Gradle в \$mod_dir...\"
+      if [ -f \"\$COORD_DIR/gauntlet/gauntlet.gradle\" ] || [ -f \"\$mod_dir/gauntlet/gauntlet.gradle\" ]; then
+        (cd \"\$mod_dir\" && ./gradlew --no-daemon --no-configuration-cache --console=plain -I \"\$INIT_G\" gauntletInfo agyWarmDependencies)
+      else
+        (cd \"\$mod_dir\" && ./gradlew --no-daemon --no-configuration-cache --console=plain -I \"\$INIT_G\" agyWarmDependencies)
+      fi
+    done < <(find \"\$COORD_DIR\" -maxdepth 2 -name gradlew -type f -print0 | sort -z)
+    rm -f \"\$INIT_G\"
+    rm -rf \"\$COORD_DIR\"/*/build \"\$COORD_DIR\"/build
+  "
+
+  for _eng in agy claude codex; do
+    if _p="$(render_coord_prompt "$_eng" "${repo}" "${slug}" 2>/dev/null | tail -n 1 | tr -d '\r')"; then
+      echo "Сформирован промпт координатора [${_eng}]: ${_p}"
+    fi
+  done
+
+  echo ""
+  echo "==> [2/2] Инициализация $slug в контуре исполнителя (agy-exec)..."
+  vm_exec_user agy-exec "
+    set -euo pipefail
+    BASE=\"\$HOME/projects/${repo}\"
+    MAIN_DIR=\"\$BASE/main\"
+    mkdir -p \"\$BASE\"
+
+    if [ ! -d \"\$MAIN_DIR/.git\" ]; then
+      gh repo clone '${slug}' \"\$MAIN_DIR\"
+    else
+      git -C \"\$MAIN_DIR\" fetch --prune origin
+    fi
+
+    /usr/local/bin/agy-trust '${repo}'
+
+    if [ -f \"\$MAIN_DIR/gauntlet/hooks/host_sizing.py\" ]; then
+      mkdir -p \"\$HOME/.config/gauntlet\"
+      chmod 0700 \"\$HOME/.config/gauntlet\"
+      python3 -I \"\$MAIN_DIR/gauntlet/hooks/host_sizing.py\" --project-dir \"\$MAIN_DIR\" --emit-properties --target-layer user --profile safe > \"\$HOME/.config/gauntlet/host.properties.tmp\"
+      chmod 0600 \"\$HOME/.config/gauntlet/host.properties.tmp\"
+      mv \"\$HOME/.config/gauntlet/host.properties.tmp\" \"\$HOME/.config/gauntlet/host.properties\"
+      echo '--> [agy-exec] Сформирован ~/.config/gauntlet/host.properties (0600)'
+    fi
+
+    if [ -f \"\$MAIN_DIR/gauntlet/adapters/antigravity/agy_hooks.py\" ]; then
+      env -u GAUNTLET_GUARD python3 -I \"\$MAIN_DIR/gauntlet/adapters/antigravity/agy_hooks.py\" selftest \"\$MAIN_DIR\"
+    fi
+    if [ -f \"\$MAIN_DIR/.agents/hooks.json\" ]; then
+      echo 'Проверка /hooks в main:'
+      (cd \"\$MAIN_DIR\" && agy -p '/hooks')
+    fi
+
+    # Прогрев кэша зависимостей Gradle для мгновенного старта worktree шагов
+    INIT_G=\"\$(mktemp /tmp/agy-warm-XXXXXX.gradle)\"
+    cat <<'GW_EOF' > \"\$INIT_G\"
+allprojects {
+    tasks.register(\"agyWarmDependencies\") {
+        notCompatibleWithConfigurationCache(\"one-off dependency cache warmup\")
+        doLast {
+            buildscript.configurations.findAll { it.canBeResolved }.each { cfg ->
+                try { cfg.files } catch (Throwable ignored) {}
+            }
+            configurations.findAll { it.canBeResolved }.each { cfg ->
+                try { cfg.files } catch (Throwable ignored) {}
+            }
+        }
+    }
+}
+GW_EOF
+    while IFS= read -r -d '' gw; do
+      mod_dir=\"\$(dirname \"\$gw\")\"
+      echo \"--> [agy-exec] Прогрев кэша Gradle в \$mod_dir...\"
+      if [ -f \"\$MAIN_DIR/gauntlet/gauntlet.gradle\" ] || [ -f \"\$mod_dir/gauntlet/gauntlet.gradle\" ]; then
+        (cd \"\$mod_dir\" && ./gradlew --no-daemon --no-configuration-cache --console=plain -I \"\$INIT_G\" gauntletInfo agyWarmDependencies)
+      else
+        (cd \"\$mod_dir\" && ./gradlew --no-daemon --no-configuration-cache --console=plain -I \"\$INIT_G\" agyWarmDependencies)
+      fi
+    done < <(find \"\$MAIN_DIR\" -maxdepth 2 -name gradlew -type f -print0 | sort -z)
+    rm -f \"\$INIT_G\"
+    rm -rf \"\$MAIN_DIR\"/*/build \"\$MAIN_DIR\"/build
+  "
+
+  echo ""
+  echo "Готово! Проект ${slug} инициализирован в обоих контурах:"
+  echo "  - Координатор: agy-vm prompt ${repo} && agy-vm coord ${repo}"
+  echo "  - Шаг задачи:  agy-vm step ${repo} <id> <branch> [high|xhigh]"
+}
+
+cmd_trust() {
+  ensure_vm_running
+  local repo="${1:-}"
+  vm_exec_user agy-coord "/usr/local/bin/agy-trust ${repo}"
+  vm_exec_user agy-exec "/usr/local/bin/agy-trust ${repo}"
+}
+
+claude_coord_prompt_template() {
+  cat <<'EOF'
+Ты — координатор серии задач по методу gauntlet в репозитории {repo_slug}, модуль(и): {modules_str}, в Claude Code CLI. Слово запуска — `coordinate`.
+План серии — файл `{plan_file}`; каталог плана `{plan_dir}` подключён к сессии через `--add-dir`, артефакты пред-проверки клади в `{plan_dir}/precheck/`.
+
+## Кто ты и чего не делаешь
+- Ведёшь план серии, формулируешь задачу для Jira, проводишь пред-проверку (4.1–4.4), готовишь промпт сессии шага, проверяешь PR и результат после мержа. Продакшен-код не пишешь.
+- Не мержишь PR и не просишь мержить. Сессию исполнителя запускает владелец.
+- Любой факт в плане и промпте шага должен пройти приёмку по доказательствам; остальное — с пометкой «не проверено».
+
+## 0. Старт и среда
+1. Первым сообщением приведи строку статуса хуков из `SessionStart` (`[gauntlet] active - …`). Если строки нет или указано `guard: off` — сообщи владельцу первой строкой и прочитай `CLAUDE.md` и `gauntlet/CLAUDE.md` целиком.
+2. Прочитай `{plan_file}` и последний отчёт. Проверь `gauntlet/config/gauntlet.properties` (`module={modules_str}`, `subagents.route`), окружение (`ORG_GRADLE_PROJECT_publicRepositories=true`, `GAUNTLET_GUARD` не `off` в сессиях шагов) и запиши параметры среды в план.
+3. Жди команды владельца на первую задачу.
+
+## 1. Цикл одной задачи
+1. Владелец сообщает о закрытии предыдущего шага: проверь merge (`gh pr view <N> --json state,mergedAt,mergeCommit`), выполни `git fetch origin`, запиши итог шага в `{plan_file}` (PR, что вошло, остатки/открытые вопросы).
+2. Выдай в чат задачу для Jira простым языком (Тема / Описание с критериями приёмки / Трудозатраты). Если `subagents.route=ask`, этим же сообщением спроси владельца о маршруте read-only карточек (`свои` через `checker`, либо внешний `codex` / `grok` по `gauntlet/subagents.md`, раздел 5) и дождись ответа.
+3. Проведи пред-проверку 4.1–4.4 (раздел 2 ниже), сохрани сводку в `{plan_dir}/precheck/step-<N>.md`. Если меняются объём или оценка — выдай дополнение и вопросы нумерованным списком с рекомендацией.
+4. Дай рекомендацию модели и уровня effort для сессии шага с обоснованием; решает владелец.
+5. Собери промпт исполнителя по приложению D метода (ветка, правила сессии, задача, факты пред-проверки с пометками, черновик Gherkin, таблица решений, цели unit-тестов, «вне задачи»), сохрани в `{plan_dir}/precheck/step-<N>-prompt.md` и **выведи готовый промпт целиком одним блоком кода прямо в чат** (для ручной вставки владельцем в пустое окно исполнителя — без `$(cat ...)` и без передачи файла промпта аргументом CLI) вместе с чистой командой запуска пустого окна на Mac:
+   - Claude Code: `agy-vm claude-exec {repo} <id> <branch> [high|xhigh|max] [model]`
+   - Antigravity: `agy-vm step {repo} <id> <branch> [high|xhigh] [model]`
+   - Codex CLI: `agy-vm codex-exec {repo} <id> <branch> [high|xhigh] [model]`
+6. Контроль PR: проверяй `gh pr checks <N>` и `gh pr view <N> --comments`. Замечания внешнего ревьюера разбирает сессия шага (ответ «Ответ Claude Code на комментарий <ревьюер>»); спорные — проверь карточкой 4.6. Не больше двух раундов замечаний (`дефект` vs `правило`), счёт раундов — в плане.
+7. После мержа: выполни `git fetch origin && git worktree add ../verify origin/<основная>` (вне рабочей копии координатора), прогони `./gradlew gauntlet --continue --console=plain` в модулях (`{modules_str}`, Docker поднят), занеси строки `> Task …`, итог прогона и сверку кода против PR/спецификации в `{plan_file}`, затем удали worktree (`git worktree remove ../verify`).
+
+## 2. Пред-проверка (4.1–4.4) и приёмка отчётов
+- Состав карточек (`gauntlet/subagents.md`, раздел 4): `4.1` карта кода (2–4 среза), `4.2` сверка фреймворка, `4.3` критик дизайна и таблицы решений, `4.4` опровергатель для каждого несущего утверждения (передавать только вопрос и пути, без выводов первого исполнителя).
+- **Свой маршрут (по умолчанию):** вызывай встроенный инструмент `Agent` с `subagent_type="checker"` (роль `.claude/agents/checker.md`, read-only, отчёт по `gauntlet/subagents.md`, разделы 1 и 3).
+- **Внешний маршрут (`codex` / `grok` по выбору владельца):** запускай по `gauntlet/subagents.md`, раздел 5, в отдельной копии `git worktree add --detach <копия> <ревизия>` (вне репозитория и не в `/tmp`); убедись, что `git -C <копия> status --porcelain` пуст, и удаляй копию только после сверки отчёта.
+- **Сверка и приёмка:** сохрани каждый отчёт карточки в `{plan_dir}/precheck/step-<N>/<карточка>.report.md` и проверь механически:
+  `python3 -I {report_check_rel} --run {plan_dir}/precheck/step-<N>/<карточка>.report.md` (для внешней копии добавь `--repo <копия>`).
+  Дополнительно выборочно перепроверь минимум одно утверждение из каждого отчёта сам; не больше двух возвратов на карточку. В план и промпт шага включай факты только с пометками «доказано (как)», «опровергнуто» или «не проверено».
+EOF
+}
+
+render_coord_prompt() {
+  local engine="$1"
+  local repo="${2##*/}"
+  local slug="${3:-}"
+  local py_script
+  py_script=$(cat <<'PY'
+import os, re, subprocess, sys
+
+engine = os.environ['ENGINE']
+repo = os.environ['REPO']
+repo_slug = os.environ.get('REPO_SLUG', '').strip()
+default_owner = os.environ.get('DEFAULT_OWNER', 'dmitriydubov')
+
+base = os.path.expanduser(f'~/projects/{repo}')
+coord_dir = os.path.join(base, 'coordinator')
+plan_dir = os.path.join(base, 'plan')
+plan_file = os.path.join(plan_dir, 'plan.md')
+
+if not os.path.isdir(coord_dir):
+    print(f"Ошибка: {coord_dir} не найден. Сначала выполните: agy-vm init <owner/{repo}>", file=sys.stderr)
+    sys.exit(1)
+
+os.makedirs(os.path.join(plan_dir, 'precheck'), exist_ok=True)
+
+if not repo_slug:
+    try:
+        url = subprocess.check_output(
+            ['git', '-C', coord_dir, 'remote', 'get-url', 'origin'],
+            text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        m = re.search(r'[:/]([^/:]+/[^/]+?)(?:\.git)?$', url)
+        repo_slug = m.group(1) if m else f'{default_owner}/{repo}'
+    except Exception:
+        repo_slug = f'{default_owner}/{repo}'
+
+modules_raw = ''
+props_path = os.path.join(coord_dir, 'gauntlet/config/gauntlet.properties')
+if os.path.isfile(props_path):
+    with open(props_path, 'r', encoding='utf-8') as f:
+        for line in f:
+            s = line.strip()
+            if not s or s.startswith('#') or s.startswith('!'):
+                continue
+            m = re.match(r'^module(?:\s*[=:]\s*|\s+)(.*)$', s)
+            if m:
+                modules_raw = m.group(1).strip()
+modules_list = [p.strip() for p in modules_raw.split(',') if p.strip()]
+modules_str = ', '.join(modules_list) if modules_list else '(корень репозитория)'
+
+out_names = {
+    'agy': 'coordinator-prompt.ready.md',
+    'claude': 'coordinator-prompt-claude.ready.md',
+    'codex': 'coordinator-prompt-codex.ready.md',
+}
+dst = os.path.join(plan_dir, out_names[engine])
+
+if engine in ('agy', 'codex'):
+    rel = 'gauntlet/adapters/antigravity/coordinator.md' if engine == 'agy' else 'gauntlet/adapters/codex/coordinator.md'
+    src = os.path.join(coord_dir, rel)
+    if not os.path.isfile(src):
+        print(f"Шаблон {src} не найден (возможно, проект без Gauntlet или без адаптера {engine}).", file=sys.stderr)
+        sys.exit(2)
+    with open(src, 'r', encoding='utf-8') as f:
+        raw = f.read()
+    had_mod_ph = '<модули>' in raw
+    text = (
+        raw.replace('<owner/repo>', repo_slug)
+           .replace('<модули>', modules_str)
+           .replace('<путь к файлу плана у владельца>', plan_file)
+           .replace('<путь к плану>', plan_file)
+           .replace('<каталог плана>', plan_dir)
+    )
+    if engine == 'agy' and not had_mod_ph:
+        target = f'в репозитории {repo_slug} ('
+        if target in text:
+            text = text.replace(target, f'в репозитории {repo_slug}, модуль(и): {modules_str} (', 1)
+        else:
+            text = f'<!-- модули: {modules_str} -->\n' + text
+else:
+    if not os.path.isfile(os.path.join(coord_dir, 'gauntlet/CLAUDE.md')):
+        print(f"Файл {coord_dir}/gauntlet/CLAUDE.md не найден (проект без Gauntlet).", file=sys.stderr)
+        sys.exit(2)
+    rc_rel = 'gauntlet/tools/report_check.py'
+    if not os.path.isfile(os.path.join(coord_dir, rc_rel)) and os.path.isfile(os.path.join(coord_dir, 'gauntlet/hooks/report_check.py')):
+        rc_rel = 'gauntlet/hooks/report_check.py'
+    text = os.environ['CLAUDE_TPL'].format(
+        repo=repo, repo_slug=repo_slug, modules_str=modules_str,
+        plan_file=plan_file, plan_dir=plan_dir, report_check_rel=rc_rel,
+    )
+
+handoff_rule = (
+    "\n\n## Правило передачи промпта исполнителю в изолированной VM (`agy-vm`)\n"
+    f"- Контуры координатора (`agy-coord`, где лежит `{plan_dir}`) и исполнителя (`agy-exec`) изолированы правами ОС (`chmod 0700`): исполнитель не имеет доступа к файлам в `{plan_dir}`.\n"
+    f"- Команды запуска исполнителя (`agy-vm step`, `agy-vm claude-exec`, `agy-vm codex-exec`) для любого репозитория (`{repo}` и др.) **всегда** открывают чистую интерактивную сессию с пустым полем ввода без передачи промпта аргументом командной строки.\n"
+    f"- **Обязательно:** сохранив промпт шага в `{plan_dir}/precheck/step-<N>-prompt.md`, **выведи готовый промпт сессии шага целиком одним блоком кода прямо в чат** (без сокращений и ссылок «см. файл»), чтобы владелец скопировал его и вставил вручную в пустое окно исполнителя.\n"
+    f"- **Запрещено** предлагать конструкцию `\"$(cat {plan_dir}/.../step-<N>-prompt.md)\"`, перенаправление `< ...step-<N>-prompt.md` или передачу промпта аргументом командной строки при запуске CLI (в том числе вместо интерактивного старта из шаблонов). Всегда давай владельцу чистую команду запуска пустого окна на Mac:\n"
+    f"  - Antigravity: `agy-vm step {repo} <id> <branch> [high|xhigh] [model]`\n"
+    f"  - Claude Code: `agy-vm claude-exec {repo} <id> <branch> [high|xhigh|max] [model]`\n"
+    f"  - Codex CLI: `agy-vm codex-exec {repo} <id> <branch> [high|xhigh] [model]`\n"
+)
+text = text.rstrip() + handoff_rule
+
+with open(dst, 'w', encoding='utf-8') as f:
+    f.write(text)
+print(dst)
+PY
+)
+  local claude_tpl=""
+  if [ "$engine" = "claude" ]; then
+    claude_tpl="$(claude_coord_prompt_template)"
+  fi
+  vm_exec_user agy-coord "ENGINE=${(qq)engine} REPO=${(qq)repo} REPO_SLUG=${(qq)slug} DEFAULT_OWNER=${(qq)DEFAULT_OWNER} CLAUDE_TPL=${(qq)claude_tpl} python3 - <<'PY'
+${py_script}
+PY"
+}
+
+cmd_prompt() {
+  ensure_vm_running
+  local engine="agy"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --agy)    engine="agy"; shift ;;
+      --claude) engine="claude"; shift ;;
+      --codex)  engine="codex"; shift ;;
+      --engine)
+        if [ $# -lt 2 ]; then
+          echo "Ошибка: флаг --engine требует значение (agy|claude|codex)." >&2
+          exit 1
+        fi
+        case "$2" in
+          agy|claude|codex) engine="$2"; shift 2 ;;
+          *) echo "Ошибка: неизвестный движок '$2' (ожидается agy|claude|codex)." >&2; exit 1 ;;
+        esac
+        ;;
+      --) shift; break ;;
+      -*)
+        echo "Использование: agy-vm prompt [--agy|--claude|--codex] [repo]" >&2
+        exit 1
+        ;;
+      *) break ;;
+    esac
+  done
+  local repo="${1:-$DEFAULT_REPO}"
+  repo="${repo##*/}"
+  local dst
+  dst="$(render_coord_prompt "$engine" "$repo" | tail -n 1 | tr -d '\r')"
+  vm_exec_user agy-coord "cat ${(qq)dst}" | pbcopy
+  echo "Промпт координатора [${engine}] (${dst}) скопирован в буфер обмена macOS (Cmd+V)."
+}
+
+cmd_coord() {
+  if [ "${1:-}" = "--claude" ]; then
+    shift; cmd_claude_coord "$@"; return
+  elif [ "${1:-}" = "--codex" ]; then
+    shift; cmd_codex_coord "$@"; return
+  elif [ "${1:-}" = "--engine" ] && [ "${2:-}" = "claude" ]; then
+    shift 2; cmd_claude_coord "$@"; return
+  elif [ "${1:-}" = "--engine" ] && [ "${2:-}" = "codex" ]; then
+    shift 2; cmd_codex_coord "$@"; return
+  fi
+  ensure_vm_running
+  local repo="$DEFAULT_REPO"
+  local model="gemini-4-carbon"
+  local effort="high"
+  local extra_args=()
+
+  # Parse optional positional args before flags (-c, -r, etc.)
+  local pos=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --) shift; extra_args+=("$@"); break ;;
+      -*) extra_args+=("$@"); break ;;
+      *)  pos+=("$1"); shift ;;
+    esac
+  done
+
+  if [ ${#pos[@]} -ge 1 ]; then
+    # If pos[1] looks like a model name rather than a repo, keep default repo
+    case "${pos[1]}" in
+      carbon|neon|argon|gemini-*|claude-*|gpt-*)
+        model="$(normalize_model "${pos[1]}")"
+        [ ${#pos[@]} -ge 2 ] && effort="${pos[2]}"
+        ;;
+      *)
+        repo="${pos[1]##*/}"
+        [ ${#pos[@]} -ge 2 ] && model="$(normalize_model "${pos[2]}")"
+        [ ${#pos[@]} -ge 3 ] && effort="${pos[3]}"
+        ;;
+    esac
+  fi
+
+  local session_name="coord-${repo//[^a-zA-Z0-9_-]/-}"
+  local extra_escaped=""
+  if [ ${#extra_args[@]} -gt 0 ]; then
+    extra_escaped="${(j: :)${(q)extra_args}}"
+  fi
+
+  echo "==> Подключение к сессии координатора '${session_name}' (репозиторий: ${repo}, модель: ${model}, effort: ${effort})"
+  echo "    Подсказка: скопировать стартовый промпт на Mac можно командой: agy-vm prompt ${repo}"
+  vm_tty_user agy-coord "
+    set -euo pipefail
+    BASE=\"\$HOME/projects/${repo}\"
+    COORD_DIR=\"\$BASE/coordinator\"
+    PLAN_DIR=\"\$BASE/plan\"
+    if [ ! -d \"\$COORD_DIR\" ]; then
+      echo \"Ошибка: \$COORD_DIR не найден. Сначала выполните: agy-vm init <owner/${repo}>\" >&2
+      exit 1
+    fi
+    mkdir -p \"\$PLAN_DIR/precheck\"
+    /usr/local/bin/agy-trust '${repo}' >/dev/null
+    if tmux has-session -t '${session_name}' 2>/dev/null; then
+      exec tmux attach-session -t '${session_name}'
+    else
+      cd \"\$COORD_DIR\"
+      exec tmux new-session -s '${session_name}' -c \"\$COORD_DIR\" \
+        \"agy --remote-control --add-dir '\$PLAN_DIR' --model '${model}' --effort '${effort}' ${extra_escaped}\"
+    fi
+  "
+}
+
+cmd_claude_coord() {
+  ensure_vm_running
+  local repo="$DEFAULT_REPO"
+  local model="opus"
+  local effort="high"
+  local extra_args=()
+  local pos=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --) shift; extra_args+=("$@"); break ;;
+      -*) extra_args+=("$@"); break ;;
+      *)  pos+=("$1"); shift ;;
+    esac
+  done
+
+  if [ ${#pos[@]} -ge 1 ]; then
+    case "${pos[1]}" in
+      opus|sonnet|haiku|fable|claude-*)
+        model="$(normalize_claude_model "${pos[1]}")"
+        if [ ${#pos[@]} -ge 2 ]; then effort="${pos[2]}"; fi
+        ;;
+      *)
+        repo="${pos[1]##*/}"
+        if [ ${#pos[@]} -ge 2 ]; then model="$(normalize_claude_model "${pos[2]}")"; fi
+        if [ ${#pos[@]} -ge 3 ]; then effort="${pos[3]}"; fi
+        ;;
+    esac
+  fi
+
+  local session_name="claude-coord-${repo//[^a-zA-Z0-9_-]/-}"
+  local extra_escaped=""
+  if [ ${#extra_args[@]} -gt 0 ]; then
+    extra_escaped="${(j: :)${(q)extra_args}}"
+  fi
+
+  echo "==> Подключение к Claude-сессии координатора '${session_name}' (репозиторий: ${repo}, модель: ${model}, effort: ${effort})"
+  echo "    Подсказка: скопировать стартовый промпт на Mac можно командой: agy-vm prompt --claude ${repo}"
+  vm_tty_user agy-coord "
+    set -euo pipefail
+    BASE=\"\$HOME/projects/${repo}\"
+    COORD_DIR=\"\$BASE/coordinator\"
+    PLAN_DIR=\"\$BASE/plan\"
+    if [ ! -d \"\$COORD_DIR\" ]; then
+      echo \"Ошибка: \$COORD_DIR не найден. Сначала выполните: agy-vm init <owner/${repo}>\" >&2
+      exit 1
+    fi
+    mkdir -p \"\$PLAN_DIR/precheck\"
+    /usr/local/bin/agy-trust '${repo}' >/dev/null
+    if tmux has-session -t '${session_name}' 2>/dev/null; then
+      exec tmux attach-session -t '${session_name}'
+    else
+      cd \"\$COORD_DIR\"
+      exec tmux new-session -s '${session_name}' -c \"\$COORD_DIR\" \
+        \"claude --permission-mode acceptEdits --add-dir '\$PLAN_DIR' --model '${model}' --effort '${effort}' ${extra_escaped}\"
+    fi
+  "
+}
+
+cmd_codex_coord() {
+  ensure_vm_running
+  local repo="$DEFAULT_REPO" model="gpt-6.2-astra" effort="high"
+  local resume_mode="" resume_id=""
+  local extra_args=() pos=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --) shift; extra_args+=("$@"); break ;;
+      -c|--continue) resume_mode="last"; shift ;;
+      -r|--resume)
+        if [ $# -lt 2 ]; then echo "Ошибка: флаг $1 требует <session_id>." >&2; exit 1; fi
+        resume_mode="id"; resume_id="$2"; shift 2 ;;
+      -*) extra_args+=("$1"); shift ;;
+      *)  pos+=("$1"); shift ;;
+    esac
+  done
+
+  if [ ${#pos[@]} -ge 1 ]; then
+    case "${pos[1]}" in
+      astra|sol|gpt-*|o1*|o3*|o4*|codex-*)
+        model="$(normalize_codex_model "${pos[1]}")"
+        if [ ${#pos[@]} -ge 2 ]; then effort="${pos[2]}"; fi
+        ;;
+      low|medium|high|xhigh|max)
+        effort="${pos[1]}"
+        if [ ${#pos[@]} -ge 2 ]; then model="$(normalize_codex_model "${pos[2]}")"; fi
+        ;;
+      *)
+        repo="${pos[1]##*/}"
+        if [ ${#pos[@]} -ge 2 ]; then model="$(normalize_codex_model "${pos[2]}")"; fi
+        if [ ${#pos[@]} -ge 3 ]; then effort="${pos[3]}"; fi
+        ;;
+    esac
+  fi
+
+  local session_name="codex-coord-${repo//[^a-zA-Z0-9_-]/-}"
+  local extra_escaped=""
+  if [ ${#extra_args[@]} -gt 0 ]; then extra_escaped="${(j: :)${(q)extra_args}}"; fi
+  local codex_cmd="codex --no-daemon -m '${model}' -c 'model_reasoning_effort=${effort}' --add-dir '\$PLAN_DIR' ${extra_escaped}"
+  if [ "$resume_mode" = "last" ]; then
+    codex_cmd="codex resume --no-daemon --last -m '${model}' -c 'model_reasoning_effort=${effort}' --add-dir '\$PLAN_DIR' ${extra_escaped}"
+  elif [ "$resume_mode" = "id" ]; then
+    codex_cmd="codex resume --no-daemon -m '${model}' -c 'model_reasoning_effort=${effort}' --add-dir '\$PLAN_DIR' ${extra_escaped} ${(q)resume_id}"
+  fi
+
+  echo "==> Подключение к Codex-сессии координатора '${session_name}' (репозиторий: ${repo}, модель: ${model}, effort: ${effort})"
+  echo "    Подсказка: скопировать стартовый промпт на Mac можно командой: agy-vm prompt --codex ${repo}"
+  vm_tty_user agy-coord "
+    set -euo pipefail
+    BASE=\"\$HOME/projects/${repo}\"; COORD_DIR=\"\$BASE/coordinator\"; PLAN_DIR=\"\$BASE/plan\"
+    if [ ! -d \"\$COORD_DIR\" ]; then
+      echo \"Ошибка: \$COORD_DIR не найден. Сначала выполните: agy-vm init <owner/${repo}>\" >&2; exit 1
+    fi
+    mkdir -p \"\$PLAN_DIR/precheck\"
+    /usr/local/bin/agy-trust '${repo}' >/dev/null
+    if [ ! -f \"\$COORD_DIR/.codex/hooks.json\" ]; then
+      echo \"[!] Инфо: в \$COORD_DIR пока нет .codex/hooks.json (оверлей лежит в gauntlet/adapters/codex/overlay; файлы в репо не копируются).\"
+    fi
+    if tmux has-session -t '${session_name}' 2>/dev/null; then
+      exec tmux attach-session -t '${session_name}'
+    else
+      cd \"\$COORD_DIR\"
+      exec tmux new-session -s '${session_name}' -c \"\$COORD_DIR\" \"${codex_cmd}\"
+    fi
+  "
+}
+
+cmd_step() {
+  if [ "${1:-}" = "--claude" ]; then
+    shift; cmd_claude_exec "$@"; return
+  elif [ "${1:-}" = "--codex" ]; then
+    shift; cmd_codex_exec "$@"; return
+  elif [ "${1:-}" = "--engine" ] && [ "${2:-}" = "claude" ]; then
+    shift 2; cmd_claude_exec "$@"; return
+  elif [ "${1:-}" = "--engine" ] && [ "${2:-}" = "codex" ]; then
+    shift 2; cmd_codex_exec "$@"; return
+  fi
+  ensure_vm_running
+  local extra_args=()
+  local pos=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --) shift; extra_args+=("$@"); break ;;
+      -*) extra_args+=("$@"); break ;;
+      *)  pos+=("$1"); shift ;;
+    esac
+  done
+
+  if [ ${#pos[@]} -lt 1 ]; then
+    echo "Использование:" >&2
+    echo "  agy-vm step [repo] <id> <branch> [high|xhigh] [model] [-c | -r <conv_id>]" >&2
+    echo "  agy-vm step [repo] <id> [-c | -r <conv_id>]   # возврат в уже созданный шаг" >&2
+    exit 1
+  fi
+
+  if [ ${#extra_args[@]} -gt 0 ]; then
+    reject_cli_prompt_args "step" "${extra_args[@]}"
+  fi
+
+  local repo="$DEFAULT_REPO"
+  local step_id=""
+  local branch=""
+  local effort="high"
+  local model="gemini-4-neon"
+
+  # Determine whether pos[1] is an initialized <repo> in agy-exec or <step_id> for default repo
+  local first="${pos[1]##*/}"
+  local first_is_repo="false"
+  if [ ${#pos[@]} -ge 2 ] && vm_exec_user agy-exec "test -d \"\$HOME/projects/${first}/main\""; then
+    if [ ${#pos[@]} -ge 3 ] || [[ "${pos[2]}" != */* ]] || vm_exec_user agy-exec "test -d \"\$HOME/projects/${first}/step-${pos[2]}\""; then
+      first_is_repo="true"
+    fi
+  fi
+
+  if [ "$first_is_repo" = "true" ]; then
+    if [ ${#pos[@]} -gt 5 ]; then
+      echo "Ошибка (step): лишние позиционные аргументы (промпт не передаётся аргументом CLI — окно исполнителя всегда открывается пустым)." >&2
+      exit 1
+    fi
+    repo="$first"
+    step_id="${pos[2]}"
+    [ ${#pos[@]} -ge 3 ] && branch="${pos[3]}"
+    [ ${#pos[@]} -ge 4 ] && effort="${pos[4]}"
+    [ ${#pos[@]} -ge 5 ] && model="$(normalize_model "${pos[5]}")"
+  else
+    if [ ${#pos[@]} -gt 4 ]; then
+      echo "Ошибка (step): лишние позиционные аргументы (промпт не передаётся аргументом CLI — окно исполнителя всегда открывается пустым)." >&2
+      exit 1
+    fi
+    repo="$DEFAULT_REPO"
+    step_id="${pos[1]}"
+    [ ${#pos[@]} -ge 2 ] && branch="${pos[2]}"
+    [ ${#pos[@]} -ge 3 ] && effort="${pos[3]}"
+    [ ${#pos[@]} -ge 4 ] && model="$(normalize_model "${pos[4]}")"
+  fi
+
+  local session_name="step-${repo//[^a-zA-Z0-9_-]/-}-${step_id//[^a-zA-Z0-9_-]/-}"
+  local extra_escaped=""
+  if [ ${#extra_args[@]} -gt 0 ]; then
+    extra_escaped="${(j: :)${(q)extra_args}}"
+  fi
+
+  echo "==> Подготовка сессии исполнителя '${session_name}' (репозиторий: ${repo}, шаг: step-${step_id}, модель: ${model}, effort: ${effort})"
+  vm_tty_user agy-exec "
+    set -euo pipefail
+    BASE=\"\$HOME/projects/${repo}\"
+    MAIN_DIR=\"\$BASE/main\"
+    STEP_DIR=\"\$BASE/step-${step_id}\"
+
+    if [ ! -d \"\$MAIN_DIR/.git\" ]; then
+      echo \"Ошибка: базовый клон \$MAIN_DIR не найден. Сначала выполните: agy-vm init <owner/${repo}>\" >&2
+      exit 1
+    fi
+
+    if tmux has-session -t '${session_name}' 2>/dev/null; then
+      echo \"==> Присоединяемся к активной tmux-сессии '${session_name}'...\"
+      exec tmux attach-session -t '${session_name}'
+    fi
+
+    if [ ! -d \"\$STEP_DIR\" ]; then
+      if [ -z '${branch}' ]; then
+        echo \"Ошибка: worktree \$STEP_DIR ещё не создан — укажите имя ветки: agy-vm step ${repo} ${step_id} <branch> [high|xhigh]\" >&2
+        exit 1
+      fi
+      git -C \"\$MAIN_DIR\" fetch --prune origin
+      DEFAULT_BRANCH=\"\$(git -C \"\$MAIN_DIR\" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||' || echo main)\"
+      echo \"==> Создание git worktree \$STEP_DIR (ветка ${branch} от origin/\$DEFAULT_BRANCH)...\"
+      if git -C \"\$MAIN_DIR\" show-ref --verify --quiet \"refs/heads/${branch}\"; then
+        git -C \"\$MAIN_DIR\" worktree add \"\$STEP_DIR\" '${branch}'
+      elif git -C \"\$MAIN_DIR\" show-ref --verify --quiet \"refs/remotes/origin/${branch}\"; then
+        git -C \"\$MAIN_DIR\" worktree add -b '${branch}' \"\$STEP_DIR\" \"origin/${branch}\"
+      else
+        git -C \"\$MAIN_DIR\" worktree add -b '${branch}' \"\$STEP_DIR\" \"origin/\$DEFAULT_BRANCH\"
+      fi
+    else
+      echo \"==> Используем существующий worktree \$STEP_DIR\"
+    fi
+
+    /usr/local/bin/agy-trust '${repo}'
+
+    if [ -f \"\$STEP_DIR/.agents/hooks.json\" ]; then
+      echo \"==> Проверка хуков в \$STEP_DIR:\"
+      (cd \"\$STEP_DIR\" && agy -p '/hooks')
+    fi
+
+    cd \"\$STEP_DIR\"
+    exec tmux new-session -s '${session_name}' -c \"\$STEP_DIR\" \
+      \"agy --remote-control --model '${model}' --effort '${effort}' ${extra_escaped}\"
+  "
+}
+
+cmd_claude_exec() {
+  ensure_vm_running
+  local extra_args=()
+  local pos=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --) shift; extra_args+=("$@"); break ;;
+      -*) extra_args+=("$@"); break ;;
+      *)  pos+=("$1"); shift ;;
+    esac
+  done
+
+  if [ ${#pos[@]} -lt 1 ]; then
+    echo "Использование:" >&2
+    echo "  agy-vm claude-exec [repo] <id> <branch> [high|xhigh|max] [model] [-c | -r <id>]" >&2
+    echo "  agy-vm claude-exec [repo] <id> [-c | -r <id>]   # возврат в уже созданный шаг" >&2
+    exit 1
+  fi
+
+  if [ ${#extra_args[@]} -gt 0 ]; then
+    reject_cli_prompt_args "claude-exec" "${extra_args[@]}"
+  fi
+
+  local repo="$DEFAULT_REPO" step_id="" branch="" effort="high" model="opus"
+  local first="${pos[1]##*/}" first_is_repo="false"
+  if [ ${#pos[@]} -ge 2 ] && vm_exec_user agy-exec "test -d \"\$HOME/projects/${first}/main\""; then
+    if [ ${#pos[@]} -ge 3 ] || [[ "${pos[2]}" != */* ]] || vm_exec_user agy-exec "test -d \"\$HOME/projects/${first}/step-${pos[2]}\""; then
+      first_is_repo="true"
+    fi
+  fi
+
+  if [ "$first_is_repo" = "true" ]; then
+    if [ ${#pos[@]} -gt 5 ]; then
+      echo "Ошибка (claude-exec): лишние позиционные аргументы (промпт не передаётся аргументом CLI — окно исполнителя всегда открывается пустым)." >&2
+      exit 1
+    fi
+    repo="$first"; step_id="${pos[2]}"
+    if [ ${#pos[@]} -ge 3 ]; then branch="${pos[3]}"; fi
+    if [ ${#pos[@]} -ge 4 ]; then effort="${pos[4]}"; fi
+    if [ ${#pos[@]} -ge 5 ]; then model="$(normalize_claude_model "${pos[5]}")"; fi
+  else
+    if [ ${#pos[@]} -gt 4 ]; then
+      echo "Ошибка (claude-exec): лишние позиционные аргументы (промпт не передаётся аргументом CLI — окно исполнителя всегда открывается пустым)." >&2
+      exit 1
+    fi
+    step_id="${pos[1]}"
+    if [ ${#pos[@]} -ge 2 ]; then branch="${pos[2]}"; fi
+    if [ ${#pos[@]} -ge 3 ]; then effort="${pos[3]}"; fi
+    if [ ${#pos[@]} -ge 4 ]; then model="$(normalize_claude_model "${pos[4]}")"; fi
+  fi
+
+  local session_name="claude-step-${repo//[^a-zA-Z0-9_-]/-}-${step_id//[^a-zA-Z0-9_-]/-}"
+  local extra_escaped=""
+  if [ ${#extra_args[@]} -gt 0 ]; then
+    extra_escaped="${(j: :)${(q)extra_args}}"
+  fi
+
+  echo "==> Подготовка Claude-сессии исполнителя '${session_name}' (репозиторий: ${repo}, шаг: step-${step_id}, модель: ${model}, effort: ${effort})"
+  vm_tty_user agy-exec "
+    set -euo pipefail
+    BASE=\"\$HOME/projects/${repo}\"; MAIN_DIR=\"\$BASE/main\"; STEP_DIR=\"\$BASE/step-${step_id}\"
+    if [ ! -d \"\$MAIN_DIR/.git\" ]; then
+      echo \"Ошибка: базовый клон \$MAIN_DIR не найден. Сначала выполните: agy-vm init <owner/${repo}>\" >&2
+      exit 1
+    fi
+    if tmux has-session -t '${session_name}' 2>/dev/null; then
+      exec tmux attach-session -t '${session_name}'
+    fi
+    if [ ! -d \"\$STEP_DIR\" ]; then
+      if [ -z '${branch}' ]; then
+        echo \"Ошибка: worktree \$STEP_DIR ещё не создан — укажите ветку: agy-vm claude-exec ${repo} ${step_id} <branch>\" >&2
+        exit 1
+      fi
+      git -C \"\$MAIN_DIR\" fetch --prune origin
+      DEFAULT_BRANCH=\"\$(git -C \"\$MAIN_DIR\" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||' || echo main)\"
+      if git -C \"\$MAIN_DIR\" show-ref --verify --quiet \"refs/heads/${branch}\"; then
+        git -C \"\$MAIN_DIR\" worktree add \"\$STEP_DIR\" '${branch}'
+      elif git -C \"\$MAIN_DIR\" show-ref --verify --quiet \"refs/remotes/origin/${branch}\"; then
+        git -C \"\$MAIN_DIR\" worktree add -b '${branch}' \"\$STEP_DIR\" \"origin/${branch}\"
+      else
+        git -C \"\$MAIN_DIR\" worktree add -b '${branch}' \"\$STEP_DIR\" \"origin/\$DEFAULT_BRANCH\"
+      fi
+    fi
+    /usr/local/bin/agy-trust '${repo}'
+    cd \"\$STEP_DIR\"
+    exec tmux new-session -s '${session_name}' -c \"\$STEP_DIR\" \
+      \"claude --permission-mode acceptEdits --model '${model}' --effort '${effort}' ${extra_escaped}\"
+  "
+}
+
+cmd_codex_exec() {
+  ensure_vm_running
+  local resume_mode="" resume_id=""
+  local extra_args=() pos=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --) shift; extra_args+=("$@"); break ;;
+      -c|--continue) resume_mode="last"; shift ;;
+      -r|--resume)
+        if [ $# -lt 2 ]; then echo "Ошибка: флаг $1 требует <session_id>." >&2; exit 1; fi
+        resume_mode="id"; resume_id="$2"; shift 2 ;;
+      -*) extra_args+=("$1"); shift ;;
+      *)  pos+=("$1"); shift ;;
+    esac
+  done
+
+  if [ ${#pos[@]} -lt 1 ]; then
+    echo "Использование:" >&2
+    echo "  agy-vm codex-exec [repo] <step> [branch] [effort] [model] [-c | -r <id>]" >&2
+    echo "  agy-vm codex-exec [repo] <step> [-c | -r <id>]   # возврат в уже созданный шаг" >&2
+    exit 1
+  fi
+
+  if [ ${#extra_args[@]} -gt 0 ]; then
+    reject_cli_prompt_args "codex-exec" "${extra_args[@]}"
+  fi
+
+  local repo="$DEFAULT_REPO" step_id="" branch="" effort="high" model="gpt-6.2-sol"
+  local first="${pos[1]##*/}" first_is_repo="false"
+  if [ ${#pos[@]} -ge 2 ] && vm_exec_user agy-exec "test -d \"\$HOME/projects/${first}/main\""; then
+    if [ ${#pos[@]} -ge 3 ] || [[ "${pos[2]}" != */* ]] || vm_exec_user agy-exec "test -d \"\$HOME/projects/${first}/step-${pos[2]}\""; then
+      first_is_repo="true"
+    fi
+  fi
+
+  local rest=()
+  if [ "$first_is_repo" = "true" ]; then
+    repo="$first"; step_id="${pos[2]}"; rest=("${pos[@]:2}")
+  else
+    step_id="${pos[1]}"; rest=("${pos[@]:1}")
+  fi
+
+  if [ ${#rest[@]} -ge 1 ]; then
+    case "${rest[1]}" in
+      low|medium|high|xhigh|max)
+        if [ ${#rest[@]} -gt 2 ]; then
+          echo "Ошибка (codex-exec): лишние позиционные аргументы (промпт не передаётся аргументом CLI — окно исполнителя всегда открывается пустым)." >&2
+          exit 1
+        fi
+        effort="${rest[1]}"
+        if [ ${#rest[@]} -ge 2 ]; then model="$(normalize_codex_model "${rest[2]}")"; fi
+        ;;
+      *)
+        if [ ${#rest[@]} -gt 3 ]; then
+          echo "Ошибка (codex-exec): лишние позиционные аргументы (промпт не передаётся аргументом CLI — окно исполнителя всегда открывается пустым)." >&2
+          exit 1
+        fi
+        branch="${rest[1]}"
+        if [ ${#rest[@]} -ge 2 ]; then effort="${rest[2]}"; fi
+        if [ ${#rest[@]} -ge 3 ]; then model="$(normalize_codex_model "${rest[3]}")"; fi
+        ;;
+    esac
+  fi
+
+  local session_name="codex-step-${repo//[^a-zA-Z0-9_-]/-}-${step_id//[^a-zA-Z0-9_-]/-}"
+  local extra_escaped=""
+  if [ ${#extra_args[@]} -gt 0 ]; then extra_escaped="${(j: :)${(q)extra_args}}"; fi
+  local codex_cmd="codex --no-daemon -m '${model}' -c 'model_reasoning_effort=${effort}' ${extra_escaped}"
+  if [ "$resume_mode" = "last" ]; then
+    codex_cmd="codex resume --no-daemon --last -m '${model}' -c 'model_reasoning_effort=${effort}' ${extra_escaped}"
+  elif [ "$resume_mode" = "id" ]; then
+    codex_cmd="codex resume --no-daemon -m '${model}' -c 'model_reasoning_effort=${effort}' ${extra_escaped} ${(q)resume_id}"
+  fi
+
+  echo "==> Подготовка Codex-сессии исполнителя '${session_name}' (репозиторий: ${repo}, шаг: step-${step_id}, модель: ${model}, effort: ${effort})"
+  vm_tty_user agy-exec "
+    set -euo pipefail
+    BASE=\"\$HOME/projects/${repo}\"; MAIN_DIR=\"\$BASE/main\"; STEP_DIR=\"\$BASE/step-${step_id}\"
+    if [ ! -d \"\$MAIN_DIR/.git\" ]; then
+      echo \"Ошибка: базовый клон \$MAIN_DIR не найден. Сначала выполните: agy-vm init <owner/${repo}>\" >&2; exit 1
+    fi
+    if tmux has-session -t '${session_name}' 2>/dev/null; then
+      exec tmux attach-session -t '${session_name}'
+    fi
+    if [ ! -d \"\$STEP_DIR\" ]; then
+      if [ -z '${branch}' ]; then
+        echo \"Ошибка: worktree \$STEP_DIR ещё не создан — укажите ветку: agy-vm codex-exec ${repo} ${step_id} <branch>\" >&2; exit 1
+      fi
+      git -C \"\$MAIN_DIR\" fetch --prune origin
+      DEFAULT_BRANCH=\"\$(git -C \"\$MAIN_DIR\" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||' || echo main)\"
+      if git -C \"\$MAIN_DIR\" show-ref --verify --quiet \"refs/heads/${branch}\"; then
+        git -C \"\$MAIN_DIR\" worktree add \"\$STEP_DIR\" '${branch}'
+      elif git -C \"\$MAIN_DIR\" show-ref --verify --quiet \"refs/remotes/origin/${branch}\"; then
+        git -C \"\$MAIN_DIR\" worktree add -b '${branch}' \"\$STEP_DIR\" \"origin/${branch}\"
+      else
+        git -C \"\$MAIN_DIR\" worktree add -b '${branch}' \"\$STEP_DIR\" \"origin/\$DEFAULT_BRANCH\"
+      fi
+    fi
+    /usr/local/bin/agy-trust '${repo}'
+    if [ ! -f \"\$STEP_DIR/.codex/hooks.json\" ]; then
+      echo \"[!] Инфо: в \$STEP_DIR пока нет .codex/hooks.json (оверлей лежит в gauntlet/adapters/codex/overlay; файлы в репо не копируются).\"
+    fi
+    cd \"\$STEP_DIR\"
+    exec tmux new-session -s '${session_name}' -c \"\$STEP_DIR\" \"${codex_cmd}\"
+  "
+}
+
+cmd_shell() {
+  ensure_vm_running
+  local role="${1:-coord}"
+  case "$role" in
+    coord|agy-coord) vm_tty_user agy-coord "exec bash -l" ;;
+    exec|agy-exec)   vm_tty_user agy-exec "exec bash -l" ;;
+    admin|root)      exec limactl shell --tty "$VM_NAME" ;;
+    *) echo "Использование: agy-vm shell [coord|exec|admin]" >&2; exit 1 ;;
+  esac
+}
+
+cmd_auth() {
+  ensure_vm_running
+  local role="${1:-}"
+  if [ "$role" = "coord" ] || [ "$role" = "agy-coord" ]; then
+    echo "==> Интерактивная авторизация контура agy-coord (keyring разблокирован)"
+    vm_tty_user agy-coord '
+      set -euo pipefail
+      echo "1) Вход в GitHub CLI (Fine-grained PAT -> HTTPS):"
+      gh auth login --hostname github.com --git-protocol https
+      gh auth setup-git
+      gh auth status
+      echo ""
+      echo "2) Первичный вход в Antigravity CLI (откроется OAuth-ссылка, после входа выйдите через /exit):"
+      agy
+    '
+  elif [ "$role" = "exec" ] || [ "$role" = "agy-exec" ]; then
+    echo "==> Интерактивная авторизация контура agy-exec (keyring разблокирован)"
+    vm_tty_user agy-exec '
+      set -euo pipefail
+      echo "1) Вход в GitHub CLI (Fine-grained PAT -> HTTPS):"
+      gh auth login --hostname github.com --git-protocol https
+      gh auth setup-git
+      gh auth status
+      echo ""
+      echo "2) Первичный вход в Antigravity CLI (откроется OAuth-ссылка, после входа выйдите через /exit):"
+      agy
+    '
+  elif [ "$role" = "claude" ]; then
+    shift || true
+    local target="both" login_flags=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        coord|agy-coord) target="coord"; shift ;;
+        exec|agy-exec)   target="exec"; shift ;;
+        both|all)        target="both"; shift ;;
+        *)               login_flags+=("$1"); shift ;;
+      esac
+    done
+    local flags_escaped=""
+    if [ ${#login_flags[@]} -gt 0 ]; then flags_escaped="${(j: :)${(q)login_flags}}"; fi
+    local users=()
+    if [ "$target" = "coord" ] || [ "$target" = "both" ]; then users+=(agy-coord); fi
+    if [ "$target" = "exec" ]  || [ "$target" = "both" ]; then users+=(agy-exec); fi
+    for u in "${users[@]}"; do
+      echo "==> Авторизация Claude Code CLI в контуре ${u}..."
+      vm_tty_run_user "$u" "/usr/local/bin/agy-unlock-keyring && claude auth login ${flags_escaped} && claude auth status"
+    done
+  elif [ "$role" = "grok" ]; then
+    shift || true
+    local target="both" mode="login" login_flags=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        coord|agy-coord) target="coord"; shift ;;
+        exec|agy-exec)   target="exec"; shift ;;
+        both|all)        target="both"; shift ;;
+        --key|--api-key) mode="key"; shift ;;
+        *)               login_flags+=("$1"); shift ;;
+      esac
+    done
+    local users=()
+    if [ "$target" = "coord" ] || [ "$target" = "both" ]; then users+=(agy-coord); fi
+    if [ "$target" = "exec" ]  || [ "$target" = "both" ]; then users+=(agy-exec); fi
+    if [ "$mode" = "key" ]; then
+      local xai_key=""
+      printf "Введите XAI_API_KEY для сохранения в gnome-keyring (%s) [ввод скрыт]: " "${(j:, :)users}" >&2
+      IFS= read -rs xai_key
+      echo "" >&2
+      if [ -z "$xai_key" ]; then
+        echo "Ошибка: пустой ключ." >&2; exit 1
+      fi
+      for u in "${users[@]}"; do
+        printf '%s' "$xai_key" | limactl shell --workdir / "$VM_NAME" sudo -iu "$u" bash -lc \
+          '/usr/local/bin/agy-unlock-keyring && secret-tool store --label="xAI Grok API Key" service xai-grok account api_key'
+        echo "==> Ключ XAI_API_KEY сохранён в keyring пользователя ${u}."
+      done
+      unset xai_key
+    else
+      local flags_escaped=""
+      if [ ${#login_flags[@]} -gt 0 ]; then flags_escaped="${(j: :)${(q)login_flags}}"; fi
+      for u in "${users[@]}"; do
+        echo "==> Авторизация Grok Build CLI (grok login -> ~/.grok) в контуре ${u}..."
+        vm_tty_run_user "$u" "/usr/local/bin/agy-unlock-keyring && mkdir -p ~/.grok && chmod 0700 ~/.grok && grok login ${flags_escaped}"
+      done
+    fi
+  elif [ "$role" = "codex" ]; then
+    shift || true
+    local target="both" mode="device" login_flags=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        coord|agy-coord) target="coord"; shift ;;
+        exec|agy-exec)   target="exec"; shift ;;
+        both|all)        target="both"; shift ;;
+        --key|--api-key) mode="key"; shift ;;
+        *)               login_flags+=("$1"); shift ;;
+      esac
+    done
+    local users=()
+    if [ "$target" = "coord" ] || [ "$target" = "both" ]; then users+=(agy-coord); fi
+    if [ "$target" = "exec" ]  || [ "$target" = "both" ]; then users+=(agy-exec); fi
+    if [ "$mode" = "key" ]; then
+      local openai_key=""
+      printf "Введите OPENAI_API_KEY для codex login --with-api-key (%s) [ввод скрыт]: " "${(j:, :)users}" >&2
+      IFS= read -rs openai_key
+      echo "" >&2
+      if [ -z "$openai_key" ]; then
+        echo "Ошибка: пустой ключ." >&2; exit 1
+      fi
+      for u in "${users[@]}"; do
+        printf '%s\n' "$openai_key" | limactl shell --workdir / "$VM_NAME" sudo -iu "$u" bash -lc \
+          '/usr/local/bin/agy-unlock-keyring && mkdir -p ~/.codex && chmod 0700 ~/.codex && codex login --with-api-key && codex login status'
+        echo "==> Ключ OPENAI_API_KEY применён в контуре ${u}."
+      done
+      unset openai_key
+    else
+      local flags_escaped=""
+      if [ ${#login_flags[@]} -gt 0 ]; then flags_escaped="${(j: :)${(q)login_flags}}"; fi
+      for u in "${users[@]}"; do
+        echo "==> Авторизация OpenAI Codex CLI (codex login --device-auth) в контуре ${u}..."
+        vm_tty_run_user "$u" "/usr/local/bin/agy-unlock-keyring && mkdir -p ~/.codex && chmod 0700 ~/.codex && codex login --device-auth ${flags_escaped} && codex login status"
+      done
+    fi
+  else
+    echo "Использование:" >&2
+    echo "  agy-vm auth <coord|exec>                         # вход в gh (PAT) и agy (OAuth)" >&2
+    echo "  agy-vm auth claude [coord|exec|both] [--console] # вход в Claude Code CLI" >&2
+    echo "  agy-vm auth grok [coord|exec|both] [--key]       # вход через grok login (~/.grok) или ключ в keyring" >&2
+    echo "  agy-vm auth codex [coord|exec|both] [--key]      # вход в Codex CLI (--device-auth или --key через stdin)" >&2
+    exit 1
+  fi
+}
+
+usage() {
+  cat <<'EOF'
+Управление изолированной VM Antigravity + Claude Code + Grok Build + Codex CLI (agy-gauntlet):
+
+  agy-vm start                                                  Запустить VM (остановив фоновый lima 'docker')
+  agy-vm stop                                                   Остановить VM
+  agy-vm status                                                 Статус VM, памяти, Docker, авторизации и tmux
+  agy-vm auth <coord|exec>                                      Интерактивный вход в gh (PAT) и agy (OAuth)
+  agy-vm auth claude [coord|exec|both] [--console]              Авторизация резервного Claude Code CLI (по умолч. оба контура)
+  agy-vm auth grok [coord|exec|both] [--key|--device-auth]      Авторизация Grok Build (grok login в ~/.grok или --key в keyring)
+  agy-vm auth codex [coord|exec|both] [--key]                   Авторизация OpenAI Codex CLI (--device-auth или --key через stdin)
+  agy-vm init [owner/repo]                                      Клонировать проект в agy-coord и agy-exec (по умолч. dmitriydubov/rvl-online)
+  agy-vm prompt [--agy|--claude|--codex] [repo]                 Скопировать стартовый промпт координатора в буфер Mac (на лету из клона)
+  agy-vm coord [--claude|--codex] [repo] [model] [effort]       Войти в tmux-сессию координатора (по умолч. agy: carbon, high)
+  agy-vm step [--claude|--codex] [repo] <id> <branch> [effort]  Создать/открыть worktree шага (по умолч. agy: neon, high)
+  agy-vm claude-coord [repo] [model] [effort] [-c | -r <id>]    Войти в tmux-сессию координатора на Claude Code (opus, high)
+  agy-vm claude-exec [repo] <id> [branch] [effort] [model]      Создать/открыть worktree шага на Claude Code (opus, high)
+  agy-vm codex-coord [repo] [model] [effort] [-c | -r <id>]     Войти в tmux-сессию координатора на Codex (gpt-6.2-astra, high)
+  agy-vm codex-exec [repo] <step> [branch] [effort] [model]     Создать/открыть worktree шага на Codex (gpt-6.2-sol, high)
+  agy-vm trust [repo]                                           Обновить trustedWorkspaces (agy) и точечное доверие ~/.codex/config.toml
+  agy-vm shell [coord|exec|admin]                               Открыть интерактивный bash внутри VM
+EOF
+}
+
+SUBCMD="${1:-help}"
+[ $# -gt 0 ] && shift || true
+
+case "$SUBCMD" in
+  start)                     cmd_start "$@" ;;
+  stop)                      cmd_stop "$@" ;;
+  status)                    cmd_status "$@" ;;
+  init)                      cmd_init "$@" ;;
+  trust)                     cmd_trust "$@" ;;
+  prompt)                    cmd_prompt "$@" ;;
+  coord)                     cmd_coord "$@" ;;
+  step)                      cmd_step "$@" ;;
+  claude-coord)              cmd_claude_coord "$@" ;;
+  claude-exec|claude-step)   cmd_claude_exec "$@" ;;
+  codex-coord)               cmd_codex_coord "$@" ;;
+  codex-exec|codex-step)     cmd_codex_exec "$@" ;;
+  shell)                     cmd_shell "$@" ;;
+  auth)                      cmd_auth "$@" ;;
+  help|-h|--help)            usage ;;
+  *) echo "Неизвестная подкоманда: $SUBCMD" >&2; usage >&2; exit 1 ;;
+esac

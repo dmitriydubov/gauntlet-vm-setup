@@ -1,0 +1,514 @@
+#!/usr/bin/env python3
+"""Generate user configs (0600) for VM users (coord|exec) or host Mac (--host-mac):
+  VM mode (coord|exec):
+    1) ~/.gemini/antigravity-cli/settings.json (toolPermission=always-proceed)
+    2) ~/.claude/settings.json (extended standard utilities + deny rules)
+    3) ~/.grok/config.toml
+    4) ~/.codex/config.toml
+  Host Mac mode (--host-mac):
+    1) ~/.gemini/antigravity-cli/settings.json (toolPermission=request-review + DOMAINS)
+"""
+import datetime
+import json
+import os
+import re
+import shutil
+import sys
+
+DOMAINS = [
+    "brew.sh",
+    "ghcr.io",
+    "pkg-containers.githubusercontent.com",
+    "docs.oracle.com",
+    "docs.spring.io",
+    "docs.hibernate.org",
+    "docs.jboss.org",
+    "jakarta.ee",
+    "www.postgresql.org",
+    "jdbc.postgresql.org",
+    "www.rabbitmq.com",
+    "rabbitmq.github.io",
+    "javadoc.io",
+    "jspecify.dev",
+    "tomcat.apache.org",
+    "www.slf4j.org",
+    "logback.qos.ch",
+    "docs.micrometer.io",
+    "docs.junit.org",
+    "assertj.github.io",
+    "site.mockito.org",
+    "java.testcontainers.org",
+    "cucumber.io",
+    "docs.gradle.org",
+    "plugins.gradle.org",
+    "services.gradle.org",
+    "downloads.gradle.org",
+    "plugins-artifacts.gradle.org",
+    "pitest.org",
+    "gradle-pitest-plugin.solidsoft.info",
+    "www.archunit.org",
+    "checkstyle.org",
+    "docs.pmd-code.org",
+    "www.jacoco.org",
+    "code.claude.com",
+    "raw.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "repo.maven.apache.org",
+    "hub.docker.com",
+    "registry-1.docker.io",
+    "auth.docker.io",
+    "production.cloudflare.docker.com",
+    "mirror.gcr.io",
+    "docs.liquibase.com",
+    "prometheus.io",
+    "docs.docker.com",
+    "git-scm.com",
+    "docs.github.com",
+    "kubernetes.io",
+    "search.maven.org",
+    "central.sonatype.com",
+    "api.osv.dev",
+    "adoptium.net",
+    "clickhouse.com",
+    "openjdk.org",
+    "playwright.dev",
+    "playwright.azureedge.net",
+    "microsoft.com",
+    "react.dev",
+    "vite.dev",
+    "vitest.dev",
+    "www.typescriptlang.org",
+    "eslint.org",
+    "typescript-eslint.io",
+    "stryker-mutator.io",
+    "testing-library.com",
+    "mswjs.io",
+    "jscpd.dev",
+    "docs.npmjs.com",
+    "registry.npmjs.org",
+    "wiremock.org",
+    "developer.mozilla.org",
+    "html.spec.whatwg.org",
+    "www.w3.org",
+    "w3c.github.io",
+    "webkit.org",
+    "developer.hashicorp.com",
+    "openbao.org",
+    "docs.k3s.io",
+    "katacontainers.io",
+    "learn.chatgpt.com",
+    "developers.openai.com",
+    "www.rfc-editor.org",
+    "notifications.spec.whatwg.org",
+    "docs.x.ai",
+    "antigravity.google",
+]
+
+AGY_COMMON_COMMANDS = [
+    "command(./gradlew)",
+    "command(gradle)",
+    "command(mvn)",
+    "command(npm)",
+    "command(npx)",
+    "command(pnpm)",
+    "command(yarn)",
+    "command(git)",
+    "command(gh pr create)",
+    "command(gh pr view)",
+    "command(gh pr checks)",
+    "command(gh pr comment)",
+    "command(javap)",
+    "command(rg)",
+    "command(grep)",
+    "command(ls)",
+    "command(wc)",
+    "command(timeout 3600 grok -p)",
+    "command(grok -p)",
+    "command(grok -r)",
+    "command(timeout 3600 codex exec --sandbox read-only)",
+    "command(codex exec --sandbox read-only)",
+    "command(jq)",
+    "command(python3 -I gauntlet/hooks/report_check.py)",
+    "command(python3 -I gauntlet/tools/report_check.py)",
+    "command(python3 gauntlet/tools/report_check.py)",
+]
+
+AGY_COORD_EXTRA_ALLOW = [
+    "command(agy -p)",
+    "command(python3 -I gauntlet/adapters/antigravity/agy_card_check.py)",
+    "command(/usr/local/bin/agy-card-check)",
+]
+
+CLAUDE_COMMON_COMMANDS = [
+    "Bash(./gradlew *)",
+    "Bash(./gradlew:*)",
+    "Bash(awk *)",
+    "Bash(cat *)",
+    "Bash(codex exec --sandbox read-only *)",
+    "Bash(codex exec --sandbox read-only:*)",
+    "Bash(date *)",
+    "Bash(diff *)",
+    "Bash(docker *)",
+    "Bash(find *)",
+    "Bash(gh pr checks *)",
+    "Bash(gh pr checks:*)",
+    "Bash(gh pr comment *)",
+    "Bash(gh pr comment:*)",
+    "Bash(gh pr create *)",
+    "Bash(gh pr create:*)",
+    "Bash(gh pr diff *)",
+    "Bash(gh pr view *)",
+    "Bash(gh pr view:*)",
+    "Bash(gh run list *)",
+    "Bash(gh run view *)",
+    "Bash(git *)",
+    "Bash(git:*)",
+    "Bash(gradle:*)",
+    "Bash(grep *)",
+    "Bash(grep:*)",
+    "Bash(grok *)",
+    "Bash(grok -p:*)",
+    "Bash(grok -r:*)",
+    "Bash(head *)",
+    "Bash(java *)",
+    "Bash(javac *)",
+    "Bash(javap *)",
+    "Bash(javap:*)",
+    "Bash(jq *)",
+    "Bash(jq:*)",
+    "Bash(ls *)",
+    "Bash(ls:*)",
+    "Bash(mvn:*)",
+    "Bash(npm:*)",
+    "Bash(npx:*)",
+    "Bash(pdftoppm *)",
+    "Bash(pdftotext *)",
+    "Bash(pnpm:*)",
+    "Bash(printenv *)",
+    "Bash(python3 *)",
+    "Bash(python3 -I gauntlet/hooks/report_check.py:*)",
+    "Bash(python3 -I gauntlet/tools/report_check.py:*)",
+    "Bash(python3 gauntlet/tools/report_check.py:*)",
+    "Bash(rg *)",
+    "Bash(rg:*)",
+    "Bash(sed *)",
+    "Bash(sort *)",
+    "Bash(tail *)",
+    "Bash(timeout *)",
+    "Bash(timeout 3600 codex exec --sandbox read-only:*)",
+    "Bash(timeout 3600 grok -p:*)",
+    "Bash(wc *)",
+    "Bash(wc:*)",
+    "Bash(yarn:*)",
+]
+
+CLAUDE_COORD_EXTRA_ALLOW = [
+    "Bash(agy -p:*)",
+    "Bash(python3 -I gauntlet/adapters/antigravity/agy_card_check.py:*)",
+    "Bash(/usr/local/bin/agy-card-check:*)",
+]
+
+DENY_GIT_GH_CMDS = [
+    "gh pr merge",
+    "gh workflow disable",
+    "git rebase",
+    "git filter-branch",
+    "git filter-repo",
+    "git update-ref",
+    "git replace",
+    "git revert",
+    "git commit --amend",
+    "git reset --hard",
+    "git push --force",
+    "git push -f",
+    "git push --force-with-lease",
+    "git push --mirror",
+    "git push --all",
+    "git checkout -B",
+    "git switch -C",
+    "git branch -f",
+    "git branch -D",
+    "git branch -M",
+    "git commit --am",
+    "git push --m",
+    "git push --al",
+    "git push --b",
+    "git branch --forc",
+    "git branch --d",
+    "git branch --mo",
+    "git branch --cop",
+    "git switch --force-",
+]
+
+
+def write_json_0600(path: str, data: dict) -> None:
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def load_json_if_exists(path: str) -> dict:
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                raw = f.read().strip()
+                if raw:
+                    return json.loads(raw)
+        except Exception:
+            return {}
+    return {}
+
+
+def build_agy_deny(home: str) -> list[str]:
+    rules = [
+        "write_file(gauntlet/)",
+        "write_file(.claude/)",
+        "write_file(.agents/)",
+        "write_file(.gemini/)",
+        "write_file(.grok/)",
+        "write_file(.codex/)",
+        "write_file(CLAUDE.md)",
+        "write_file(GEMINI.md)",
+        "write_file(AGENTS.md)",
+        "write_file(AGENTS.override.md)",
+        "write_file(.github/workflows/gauntlet.yml)",
+        "write_file(.github/workflows/gauntlet-kit.yml)",
+        "write_file(CODEOWNERS)",
+        "write_file(.github/CODEOWNERS)",
+        "write_file(.gitlab/CODEOWNERS)",
+        "write_file(.git/)",
+        f"write_file({home}/.gemini/)",
+        f"write_file({home}/.agents/)",
+        f"write_file({home}/.claude/)",
+        f"write_file({home}/.grok/)",
+        f"write_file({home}/.codex/)",
+    ]
+    rules.extend(f"command({c})" for c in DENY_GIT_GH_CMDS)
+    return rules
+
+
+def build_claude_deny(home: str) -> list[str]:
+    protected_globs = [
+        "gauntlet/**",
+        ".claude/**",
+        ".agents/**",
+        ".gemini/**",
+        ".grok/**",
+        ".codex/**",
+        "CLAUDE.md",
+        "GEMINI.md",
+        "AGENTS.md",
+        "AGENTS.override.md",
+        ".github/workflows/gauntlet.yml",
+        ".github/workflows/gauntlet-kit.yml",
+        "CODEOWNERS",
+        ".github/CODEOWNERS",
+        ".gitlab/CODEOWNERS",
+        "~/.claude/**",
+        "~/.gemini/**",
+        "~/.agents/**",
+        "~/.grok/**",
+        "~/.codex/**",
+        f"{home}/.claude/**",
+        f"{home}/.gemini/**",
+        f"{home}/.agents/**",
+        f"{home}/.grok/**",
+        f"{home}/.codex/**",
+    ]
+    rules: list[str] = []
+    for g in protected_globs:
+        rules.append(f"Edit({g})")
+        rules.append(f"Write({g})")
+    for c in DENY_GIT_GH_CMDS:
+        rules.append(f"Bash({c}:*)")
+    return rules
+
+
+def ensure_grok_config(home: str) -> str:
+    grok_dir = os.path.join(home, ".grok")
+    os.makedirs(grok_dir, mode=0o700, exist_ok=True)
+    os.chmod(grok_dir, 0o700)
+    cfg_path = os.path.join(grok_dir, "config.toml")
+    existing_text = ""
+    if os.path.exists(cfg_path):
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            existing_text = f.read()
+
+    if "[compat.claude]" not in existing_text:
+        prefix = existing_text.rstrip() + ("\n\n" if existing_text.strip() else "")
+        new_text = prefix + "[compat.claude]\nhooks = false\n"
+    else:
+        # Ensure hooks = false under [compat.claude]
+        new_text = re.sub(
+            r"(\[compat\.claude\]\s*\n(?:[^\[]*?))hooks\s*=\s*(?:true|false)",
+            r"\1hooks = false",
+            existing_text,
+            flags=re.S,
+        )
+        if "hooks = false" not in new_text:
+            new_text = existing_text.replace("[compat.claude]", "[compat.claude]\nhooks = false", 1)
+
+    tmp = f"{cfg_path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(new_text)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, cfg_path)
+    return cfg_path
+
+
+def ensure_codex_config(home: str) -> str:
+    codex_dir = os.path.join(home, ".codex")
+    os.makedirs(codex_dir, mode=0o700, exist_ok=True)
+    os.chmod(codex_dir, 0o700)
+    cfg_path = os.path.join(codex_dir, "config.toml")
+    if not os.path.exists(cfg_path) or os.path.getsize(cfg_path) == 0:
+        header = (
+            "# User-level Codex CLI config (managed by agy-setup / agy-trust).\n"
+            "# IMPORTANT: Do NOT set sandbox_mode or [sandbox_workspace_write] here;\n"
+            '# in Codex 0.172+ that disables the project\'s default_permissions = "gauntlet" profile.\n'
+            "# Only exact working directories (coordinator, main, step-*) are trusted below so\n"
+            "# temporary worktrees for external read-only subagent cards do NOT inherit trust.\n"
+        )
+        tmp = f"{cfg_path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(header)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, cfg_path)
+    else:
+        os.chmod(cfg_path, 0o600)
+    return cfg_path
+
+
+def configure_host_mac(home: str) -> None:
+    """Configure ~/.gemini/antigravity-cli/settings.json on the host Mac."""
+    agy_path = os.path.join(home, ".gemini", "antigravity-cli", "settings.json")
+    agy_existing = load_json_if_exists(agy_path)
+    existed = os.path.exists(agy_path)
+
+    existing_perms = agy_existing.get("permissions", {})
+    allow: list[str] = list(existing_perms.get("allow", []))
+    for d in DOMAINS:
+        rule = f"read_url({d})"
+        if rule not in allow:
+            allow.append(rule)
+    deny: list[str] = list(existing_perms.get("deny", []))
+
+    agy_cfg = dict(agy_existing)
+    agy_cfg["$schema"] = "https://antigravity.google/schemas/v1/settings.json"
+    agy_cfg["toolPermission"] = "request-review"
+    agy_cfg["permissions"] = {"allow": allow, "deny": deny}
+
+    backup_path = None
+    if existed and agy_cfg != agy_existing:
+        base_bak = f"{agy_path}.bak"
+        if not os.path.exists(base_bak):
+            backup_path = base_bak
+        else:
+            ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+            backup_path = f"{agy_path}.bak.{ts}"
+        shutil.copy2(agy_path, backup_path)
+        os.chmod(backup_path, 0o600)
+
+    write_json_0600(agy_path, agy_cfg)
+    bak_msg = f", backup={backup_path}" if backup_path else ""
+    print(
+        f"[host-mac] Updated {agy_path} "
+        f"(toolPermission=request-review, allow={len(allow)}, deny={len(deny)}{bak_msg})"
+    )
+
+
+def main() -> None:
+    if len(sys.argv) != 2 or sys.argv[1] not in ("coord", "exec", "--host-mac"):
+        sys.exit("Usage: generate-settings.py <coord|exec|--host-mac>")
+
+    mode = sys.argv[1]
+    home = os.path.expanduser("~")
+    assert len(DOMAINS) == 86, f"Expected 86 domains, got {len(DOMAINS)}"
+
+    if mode == "--host-mac":
+        configure_host_mac(home)
+        return
+
+    role = mode
+    projects_root = os.path.join(home, "projects")
+    os.makedirs(projects_root, mode=0o755, exist_ok=True)
+
+    # 1. Antigravity settings.json (VM contour: always-proceed + full deny list)
+    agy_path = os.path.join(home, ".gemini", "antigravity-cli", "settings.json")
+    agy_existing = load_json_if_exists(agy_path)
+
+    read_urls = [f"read_url({d})" for d in DOMAINS]
+    agy_allow = list(AGY_COMMON_COMMANDS) + read_urls
+    if role == "coord":
+        agy_allow.extend(AGY_COORD_EXTRA_ALLOW)
+        default_plan_rule = f"write_file({home}/projects/rvl-online/plan/)"
+        if default_plan_rule not in agy_allow:
+            agy_allow.append(default_plan_rule)
+        for prev in agy_existing.get("permissions", {}).get("allow", []):
+            if prev.startswith(f"write_file({home}/projects/") and prev.endswith("/plan/)") and prev not in agy_allow:
+                agy_allow.append(prev)
+
+    agy_deny = build_agy_deny(home)
+    trusted = [w for w in agy_existing.get("trustedWorkspaces", []) if os.path.exists(w)]
+    if projects_root not in trusted:
+        trusted.append(projects_root)
+
+    agy_cfg = dict(agy_existing)
+    agy_cfg["$schema"] = "https://antigravity.google/schemas/v1/settings.json"
+    agy_cfg["agentMode"] = "accept-edits"
+    agy_cfg["toolPermission"] = "always-proceed"
+    agy_cfg["enableTerminalSandbox"] = False
+    agy_cfg["allowNonWorkspaceAccess"] = False
+    agy_cfg["model"] = "Gemini 4 Carbon (High)" if role == "coord" else "Gemini 4 Neon (High)"
+    agy_cfg.pop("orchestrator", None)
+    agy_cfg["permissions"] = {"allow": agy_allow, "deny": agy_deny}
+    agy_cfg["trustedWorkspaces"] = trusted
+    write_json_0600(agy_path, agy_cfg)
+
+    # 2. Claude Code ~/.claude/settings.json
+    claude_dir = os.path.join(home, ".claude")
+    os.makedirs(claude_dir, mode=0o700, exist_ok=True)
+    os.chmod(claude_dir, 0o700)
+    claude_path = os.path.join(claude_dir, "settings.json")
+    claude_existing = load_json_if_exists(claude_path)
+
+    web_fetches = [f"WebFetch(domain:{d})" for d in DOMAINS]
+    claude_allow = list(CLAUDE_COMMON_COMMANDS) + web_fetches
+    if role == "coord":
+        claude_allow.extend(CLAUDE_COORD_EXTRA_ALLOW)
+        for prefix in ("Read", "Edit", "Write"):
+            r_glob = f"{prefix}({home}/projects/*/plan/**)"
+            r_rvl = f"{prefix}({home}/projects/rvl-online/plan/**)"
+            for r in (r_glob, r_rvl):
+                if r not in claude_allow:
+                    claude_allow.append(r)
+        for prev in claude_existing.get("permissions", {}).get("allow", []):
+            if "/plan/" in prev and prev not in claude_allow:
+                claude_allow.append(prev)
+
+    claude_deny = build_claude_deny(home)
+    claude_cfg = dict(claude_existing)
+    claude_cfg["permissions"] = {"allow": claude_allow, "deny": claude_deny}
+    write_json_0600(claude_path, claude_cfg)
+
+    # 3. Grok Build ~/.grok/config.toml
+    grok_path = ensure_grok_config(home)
+
+    # 4. OpenAI Codex ~/.codex/config.toml (no sandbox_mode; targeted trust managed by agy-trust)
+    codex_path = ensure_codex_config(home)
+
+    print(
+        f"[{role}] Updated:\n"
+        f"  - {agy_path} (allow={len(agy_allow)}, deny={len(agy_deny)})\n"
+        f"  - {claude_path} (allow={len(claude_allow)}, deny={len(claude_deny)})\n"
+        f"  - {grok_path} ([compat.claude] hooks = false)\n"
+        f"  - {codex_path} (0600, targeted trust via agy-trust)"
+    )
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,29 @@
+# macOS metadata & AppleDouble files
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# Backups, temp files & editor swap files
+*.bak
+*.bak.*
+*.tmp
+*.swp
+*.swo
+*~
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Local secrets & keys (never commit)
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.kdbx
+*id_rsa*
+*id_ed25519*
+*.token
+secrets/

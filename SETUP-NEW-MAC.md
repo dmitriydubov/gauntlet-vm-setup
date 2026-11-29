@@ -1,0 +1,255 @@
+# Развёртывание изолированной VM `agy-gauntlet` с нуля на новом Mac (Apple Silicon)
+
+Эта инструкция позволяет за 10–15 минут поднять воспроизводимое окружение для работы с Google Antigravity CLI (`agy`), Claude Code CLI (`claude`), OpenAI Codex CLI (`codex`) и Grok Build CLI (`grok`) по методу Gauntlet на любом новом Mac с процессором Apple Silicon (`arm64`).
+
+---
+
+## 0. Предпосылки на новом Mac
+
+Установите базовые инструменты на хостовой macOS:
+
+```zsh
+# 1. Xcode Command Line Tools (git, python3 и т.д.)
+xcode-select --install
+
+# 2. Homebrew (если ещё не установлен)
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+
+# 3. Lima >= 2.0 (виртуализация Apple Virtualization.framework — vmType: vz)
+brew install lima
+limactl --version
+
+# 4. (Опционально) Antigravity CLI на самом Mac
+curl -fsSL https://antigravity.google/cli/install.sh | bash
+
+# 5. Добавить ~/.local/bin в PATH (если ещё не добавлено)
+grep -q '\.local/bin' ~/.zshrc 2>/dev/null || echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+source ~/.zshrc
+```
+
+---
+
+## 1. Клонирование репозитория `vm-setup`
+
+```zsh
+git clone <URL-вашего-репозитория-vm-setup> ~/vm-setup
+cd ~/vm-setup
+```
+
+> Каталог `~/vm-setup` не хранит токенов, ключей и секретов — всё чувствительное хранится только внутри изолированной VM в `gnome-keyring` и файлах `0600` раздельных пользователей `agy-coord` / `agy-exec`.
+
+---
+
+## 2. Подбор `cpus` / `memory` в `agy-gauntlet.lima.yaml` под RAM вашего Mac
+
+Перед первым запуском `./bootstrap-mac.sh` отредактируйте `cpus`, `memory` и при необходимости `disk` в [`agy-gauntlet.lima.yaml`](agy-gauntlet.lima.yaml) под объём оперативной памяти вашего Mac:
+
+| RAM на Mac | Рекомендуемый `cpus` | Рекомендуемый `memory` | `disk` | Ожидаемый профиль `host.properties` (`safe`) |
+| :--- | :---: | :---: | :---: | :--- |
+| **16 GiB** | `6` – `8` | `"8GiB"` (или `"10GiB"`, если закрыты тяжёлые IDE/браузер) | `"100GiB"` | `gherkin.shards=1–2`, `pit.threads=4–6` |
+| **24 GiB** *(по умолчанию)* | `10` – `12` | `"14GiB"` | `"120GiB"` | `gherkin.shards=3`, `pit.threads=8–10` |
+| **36+ GiB** (36 / 48 / 64 GiB) | `12` – `14` | `"20GiB"` – `"24GiB"` | `"150GiB"` | `gherkin.shards=4`, `pit.threads=10–12` |
+
+> [!TIP]
+> **Автоматический подбор параллелизма Gauntlet:** вручную угадывать число шардов не нужно. При каждом `agy-vm init <owner/repo>`, если в репозитории есть `gauntlet/hooks/host_sizing.py`, скрипт автоматически пересчитает безопасные значения под фактические CPU и RAM вашей VM и запишет `~/.config/gauntlet/host.properties` (`--emit-properties --target-layer user --profile safe`, права `0600`) в обоих контурах (`agy-coord` и `agy-exec`).
+>
+> Если вы поменяете `cpus` / `memory` в уже существующей VM (`limactl edit agy-gauntlet`), просто перезапустите VM (`agy-vm stop && agy-vm start`) и повторите `agy-vm init dmitriydubov/<repo>` — `host.properties` обновится автоматически.
+
+---
+
+## 3. Автоматическая настройка Mac и провижининг VM
+
+Запустите идемпотентный скрипт bootstrap из корня репозитория:
+
+```zsh
+cd ~/vm-setup
+./bootstrap-mac.sh
+```
+
+Скрипт безопасно (и повторно запускаемо без разрушения существующей VM) выполнит:
+1. Проверит наличие `limactl`, `python3` и `agy` на Mac.
+2. Настроит `~/.gemini/antigravity-cli/settings.json` на самом Mac через `scripts/generate-settings.py --host-mac`:
+   - сохранит резервную копию существующего файла (`.bak`, права `0600`);
+   - выставит `"toolPermission": "request-review"` (защитный режим на хостовом Mac);
+   - добавит белый список из 86 доменов документации (`read_url(...)`), не стирая ваши существующие правила.
+3. Создаст симлинк `~/vm-setup/bin/agy-vm -> ~/.local/bin/agy-vm`.
+4. Создаст и запустит VM `agy-gauntlet` из `agy-gauntlet.lima.yaml` (`mounts: []`, `hostLoopback: false`, `forwardAgent: false` — полная изоляция от диска и сети Mac).
+5. Передаст скрипты провижининга в `/usr/local/share/agy-setup` внутри VM и выполнит:
+   - `provision-system.sh`: `sysctl` (включая TCP keepalive и `inotify`), OpenJDK 21 + 25, Node.js 22 LTS + Corepack, Docker Engine (`CgroupDriver=systemd`), `gh`, `bubblewrap`, `ripgrep`, `poppler-utils`, `tmux`, `gnome-keyring`, `@xai-official/grok`, `@openai/codex`, изолированных пользователей без `sudo` (`agy-coord`, `agy-exec`, `chmod 0700`) и утилиты `/usr/local/bin/agy-{unlock-keyring,trust,as,card-check}`;
+   - `preload-images.sh`: предзагрузка Docker-образов Testcontainers (`postgres`, `rabbitmq`, `ryuk`, `minio`) + проверка `docker pause/unpause` и запуска RabbitMQ на ARM64;
+   - `setup-user.sh coord` и `setup-user.sh exec`: установка нативных `agy` и `claude`, генерация конфигов (`"toolPermission": "always-proceed"`, `"agentMode": "accept-edits"`, полный список `permissions.deny` для защиты набора `gauntlet/` и деструктивных команд `git`/`gh`, расширенный allowlist штатных утилит в `~/.claude/settings.json`).
+
+> Если нужно обновить только настройки хостового Mac и симлинк без провижининга VM:
+> ```zsh
+> ./bootstrap-mac.sh --host-only
+> ```
+
+---
+
+## 4. Создание Fine-grained GitHub PAT
+
+Для авторизации `gh` внутри VM создайте **Fine-grained personal access token** на GitHub (`Settings -> Developer settings -> Personal access tokens -> Fine-grained tokens -> Generate new token`):
+
+* **Token name:** например, `agy-gauntlet-vm`
+* **Expiration:** 30–90 дней (рекомендуется регулярная ротация)
+* **Resource owner:** ваш аккаунт (`dmitriydubov` или организация)
+* **Repository access:** **Only select repositories** — выберите только нужные рабочие репозитории (например, `rvl-online`, `medius`)
+* **Repository permissions:**
+
+| Право (Repository permission) | Уровень доступа | Зачем нужно |
+| :--- | :---: | :--- |
+| **Contents** | **Read and write** | `git clone/fetch/push`, создание веток для шагов |
+| **Pull requests** | **Read and write** | `gh pr create`, `gh pr view`, `gh pr comment` |
+| **Actions** | **Read-only** | `gh run list`, `gh run view`, `gh pr checks` |
+| **Commit statuses** | **Read-only** | Чтение статусов CI-проверок на PR |
+| **Metadata** | **Read-only** *(обязательно)* | Базовый доступ к API репозитория |
+
+> [!WARNING]
+> **НЕ выдавайте** права `Administration`, `Workflows` (Read and write), `Environments`, `Secrets`, `Variables` или `Delete repositories`. Запрет на `gh pr merge` и переписывание истории дополнительно закреплён на уровне `permissions.deny` внутри VM, но принцип минимальных прав в PAT остаётся обязательным слоем защиты.
+
+---
+
+## 5. Ручная авторизация внутри VM
+
+После завершения `./bootstrap-mac.sh` выполните интерактивный вход (токен PAT и OAuth-сессии сохранятся раздельно в `gnome-keyring` / домашних каталогах `agy-coord` и `agy-exec`):
+
+```zsh
+# 1. Обязательно: GitHub CLI (Fine-grained PAT -> HTTPS) + Antigravity CLI (OAuth)
+agy-vm auth coord
+agy-vm auth exec
+
+# 2. Опционально: резервные движки и внешние read-only маршруты сабагентов
+agy-vm auth claude                 # Claude Code CLI (подписка OAuth; или: agy-vm auth claude both --console)
+agy-vm auth codex                  # OpenAI Codex CLI (--device-auth; или: agy-vm auth codex --key)
+agy-vm auth grok                   # Grok Build CLI (grok login; или: agy-vm auth grok --key в keyring)
+
+# 3. Проверить состояние VM, Docker, памяти и всех авторизаций
+agy-vm status
+```
+
+---
+
+## 6. Настройка TCP keepalive для стабильной работы через VPN
+
+Многие VPN-туннели и корпоративные NAT сбрасывают «тихие» TCP-соединения ровно через 60 секунд бездействия (во время длинного рассуждения модели это проявляется как `Model unavailable` / `unexpected EOF`).
+
+1. **Внутри VM** параметры уже прописаны постоянно в `/etc/sysctl.d/99-gauntlet.conf`:
+   ```ini
+   net.ipv4.tcp_keepalive_time = 25
+   net.ipv4.tcp_keepalive_intvl = 10
+   net.ipv4.tcp_keepalive_probes = 3
+   ```
+2. **На самом Mac (хост):**
+   - Быстрое применение до перезагрузки:
+     ```zsh
+     sudo sysctl -w net.inet.tcp.keepidle=25000 net.inet.tcp.keepintvl=10000
+     ```
+   - *(Опционально)* Постоянное применение после каждой перезагрузки macOS через `LaunchDaemon`:
+     ```zsh
+     sudo tee /Library/LaunchDaemons/local.tcp-keepalive.plist >/dev/null <<'EOF'
+     <?xml version="1.0" encoding="UTF-8"?>
+     <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+     <plist version="1.0">
+     <dict>
+       <key>Label</key>
+       <string>local.tcp-keepalive</string>
+       <key>ProgramArguments</key>
+       <array>
+         <string>/usr/sbin/sysctl</string>
+         <string>-w</string>
+         <string>net.inet.tcp.keepidle=25000</string>
+         <string>net.inet.tcp.keepintvl=10000</string>
+       </array>
+       <key>RunAtLoad</key>
+       <true/>
+     </dict>
+     </plist>
+     EOF
+     sudo chown root:wheel /Library/LaunchDaemons/local.tcp-keepalive.plist
+     sudo chmod 0644 /Library/LaunchDaemons/local.tcp-keepalive.plist
+     sudo launchctl bootstrap system /Library/LaunchDaemons/local.tcp-keepalive.plist
+     ```
+   - Проверка текущих значений на Mac:
+     ```zsh
+     sysctl net.inet.tcp.keepidle net.inet.tcp.keepintvl
+     ```
+
+---
+
+## 7. Подключение проектов и мульти-проектный цикл (`rvl-online` и `medius`)
+
+Одна VM `agy-gauntlet` обслуживает сразу несколько независимых репозиториев. Каждый проект получает собственные каталоги `/home/agy-coord/projects/<repo>/` и `/home/agy-exec/projects/<repo>/`, отдельные `plan/plan.md` и раздельные `tmux`-сессии.
+
+### Шаг 7.1. Инициализация репозиториев
+
+```zsh
+# Основной проект (по умолчанию в agy-vm)
+agy-vm init dmitriydubov/rvl-online
+
+# Второй проект (например, medius — предварительно добавьте его в Fine-grained PAT)
+agy-vm init dmitriydubov/medius
+```
+
+Для каждого репозитория `agy-vm init` автоматически:
+- клонирует проект в `agy-coord` (`coordinator`) и `agy-exec` (`main`);
+- прописывает доверие в `agy`, `claude` и точечно в `~/.codex/config.toml` (`agy-trust`);
+- при наличии `gauntlet/hooks/host_sizing.py` генерирует `~/.config/gauntlet/host.properties` (`0600`) в обоих контурах;
+- прогоняет `selftest` / `/hooks` и прогревает кэш зависимостей Gradle;
+- формирует стартовые промпты координатора для `agy`, `claude` и `codex`.
+
+### Шаг 7.2. Мульти-проектный цикл с пустым окном исполнителя
+
+> [!IMPORTANT]
+> **Правило пустого старта исполнителя:**
+> - Контуры `agy-coord` (где хранятся `plan/plan.md` и `plan/precheck/step-<N>-prompt.md`) и `agy-exec` изолированы правами ОС (`chmod 0700`): исполнитель физически не имеет доступа к файлам координатора.
+> - Команды `agy-vm step`, `agy-vm claude-exec` и `agy-vm codex-exec` для **любого** репозитория (`rvl-online`, `medius` и др.) **всегда** открывают чистую интерактивную сессию с пустым полем ввода — передача промпта аргументом CLI (включая `-p`, `--prompt`, `$(cat ...)` или позиционный текст) заблокирована.
+> - Координатор по встроенному правилу `agy-vm prompt` всегда выводит готовый промпт шага **целиком одним блоком кода прямо в чат**. Владелец копирует этот блок и вручную вставляет (`Cmd+V` -> `Enter`) в открывшееся пустое окно исполнителя.
+
+#### Пример 1: работа над `rvl-online` (репозиторий по умолчанию)
+```zsh
+# Вкладка 1 — Координатор rvl-online:
+agy-vm prompt                           # скопировать стартовый промпт координатора в буфер Mac
+agy-vm coord                            # открыть tmux-сессию coord-rvl-online (Cmd+V -> Enter)
+# (альтернативные движки: agy-vm prompt --claude && agy-vm claude-coord
+#                         agy-vm prompt --codex  && agy-vm codex-coord)
+
+# Вкладка 2 — Исполнитель шага rvl-online (открывается ПУСТЫМ, затем Cmd+V промпта из чата координатора):
+agy-vm step k17 task/k17-example high
+# (или на Claude / Codex:
+#  agy-vm claude-exec k17 task/k17-example high
+#  agy-vm codex-exec k17 task/k17-example high)
+
+# Возврат в уже созданный шаг:
+agy-vm step k17 -c
+```
+
+#### Пример 2: параллельная работа над `medius`
+```zsh
+# Вкладка 3 — Координатор medius:
+agy-vm prompt medius                    # скопировать стартовый промпт координатора medius в буфер Mac
+agy-vm coord medius                     # открыть tmux-сессию coord-medius (Cmd+V -> Enter)
+# (альтернативные движки: agy-vm prompt --claude medius && agy-vm claude-coord medius
+#                         agy-vm prompt --codex medius  && agy-vm codex-coord medius)
+
+# Вкладка 4 — Исполнитель шага medius (открывается ПУСТЫМ, затем Cmd+V промпта из чата координатора):
+agy-vm step medius m01 feat/m01-example high
+# (или на Claude / Codex:
+#  agy-vm claude-exec medius m01 feat/m01-example high
+#  agy-vm codex-exec medius m01 feat/m01-example high)
+
+# Возврат в уже созданный шаг medius:
+agy-vm step medius m01 -c
+```
+
+---
+
+## 8. Ежедневное управление и обновление
+
+```zsh
+agy-vm start          # запустить VM (гасит фоновый lima 'docker', если он запущен)
+agy-vm status         # статус VM, памяти, Docker, авторизаций и активных tmux-сессий
+agy-vm stop           # остановить VM после работы и вернуть RAM хостовому Mac
+agy-vm trust [repo]   # пересобрать trustedWorkspaces (agy) и точечное доверие ~/.codex/config.toml
+```
+
+Если вы обновили репозиторий `~/vm-setup` (`git pull`), повторно прогоните `./bootstrap-mac.sh` — он идемпотентно обновит настройки Mac, скрипты внутри VM и конфиги обоих пользователей, не удаляя клонированные проекты, историю сессий и сохранённые авторизации.
