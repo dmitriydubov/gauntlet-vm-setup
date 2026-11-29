@@ -185,6 +185,78 @@ cmd_status() {
   fi
 }
 
+cmd_stats() {
+  ensure_vm_running
+  echo "=== Host macOS: Lima VM '${VM_NAME}' (CPU / RAM) ==="
+  local ha_pid=""
+  if [ -f "${HOME}/.lima/${VM_NAME}/ha.pid" ]; then
+    ha_pid="$(tr -dc '0-9' < "${HOME}/.lima/${VM_NAME}/ha.pid" 2>/dev/null || true)"
+  fi
+  LC_ALL=C ps -eo pid,pcpu,pmem,rss,comm,args | LC_ALL=C awk -v vm="$VM_NAME" -v ha="$ha_pid" '
+    function fmt_rss(kb) {
+      if (kb >= 1048576) return sprintf("%.2f GiB", kb / 1048576.0);
+      if (kb >= 1024)    return sprintf("%.1f MiB", kb / 1024.0);
+      return sprintf("%d KiB", kb);
+    }
+    BEGIN { printf "%7s  %6s  %5s  %10s  %s\n", "PID", "%CPU", "%MEM", "RSS", "PROCESS"; found = 0; }
+    NR > 1 {
+      pid = $1; pcpu = $2; pmem = $3; rss = $4; comm = $5;
+      line = $0;
+      is_ha = (ha != "" && pid == ha);
+      is_vz = (index(line, "Virtualization.VirtualMachine") > 0);
+      is_qemu = (index(line, "qemu-system") > 0 && index(line, vm) > 0);
+      if (is_ha || is_vz || is_qemu) {
+        label = is_ha ? ("limactl hostagent (" vm ")") : (is_vz ? "Apple Virtualization.VM (vz)" : comm);
+        printf "%7s  %5s%%  %4s%%  %10s  %s\n", pid, pcpu, pmem, fmt_rss(rss), label;
+        found = 1;
+      }
+    }
+    END { if (!found) print "  (процессы Lima не найдены)"; }
+  '
+
+  limactl shell --workdir / "$VM_NAME" bash -s <<'EOF'
+set -euo pipefail
+echo ""
+echo "=== VM CPU & Uptime ==="
+echo "vCPU: $(nproc) | $(uptime)"
+
+echo ""
+echo "=== VM PSI (/proc/pressure) ==="
+for res in cpu memory io; do
+  if [ -r "/proc/pressure/${res}" ]; then
+    sed "s/^/${res}: /" "/proc/pressure/${res}"
+  fi
+done
+
+echo ""
+echo "=== VM Memory (free -h) ==="
+free -h
+
+echo ""
+echo "=== Top 15 VM processes by RSS ==="
+printf "%7s  %-12s  %6s  %9s  %s\n" "PID" "USER" "%CPU" "RSS" "COMMAND"
+ps -eo pid,user:12,pcpu,rss,args --sort=-rss --no-headers | head -n 15 | awk '{
+  args = "";
+  for (i = 5; i <= NF; i++) args = args (i > 5 ? " " : "") $i;
+  if (length(args) > 72) args = substr(args, 1, 69) "...";
+  printf "%7s  %-12s  %5s%%  %d  %s\n", $1, $2, $3, $4 * 1024, args;
+}' | numfmt --field=4 --to=iec-i --suffix=B --padding=9
+
+echo ""
+echo "=== Docker containers (sudo docker stats --no-stream) ==="
+if [ -n "$(sudo docker ps -q 2>/dev/null || true)" ]; then
+  sudo docker stats --no-stream
+else
+  echo "  (нет запущенных контейнеров)"
+fi
+EOF
+}
+
+cmd_top() {
+  ensure_vm_running
+  exec limactl shell --tty --workdir / "$VM_NAME" bash -lc 'command -v btop >/dev/null 2>&1 || sudo apt-get install -y -qq btop; exec btop'
+}
+
 cmd_init() {
   ensure_vm_running
   local slug="${1:-}"
@@ -403,7 +475,7 @@ render_coord_prompt() {
   local slug="${3:-}"
   local py_script
   py_script=$(cat <<'PY'
-import os, re, subprocess, sys
+import base64, os, re, subprocess, sys
 
 engine = os.environ['ENGINE']
 repo = os.environ['REPO']
@@ -482,7 +554,8 @@ else:
     rc_rel = 'gauntlet/tools/report_check.py'
     if not os.path.isfile(os.path.join(coord_dir, rc_rel)) and os.path.isfile(os.path.join(coord_dir, 'gauntlet/hooks/report_check.py')):
         rc_rel = 'gauntlet/hooks/report_check.py'
-    text = os.environ['CLAUDE_TPL'].format(
+    claude_tpl_raw = base64.b64decode(os.environ['CLAUDE_TPL_B64']).decode('utf-8')
+    text = claude_tpl_raw.format(
         repo=repo, repo_slug=repo_slug, modules_str=modules_str,
         plan_file=plan_file, plan_dir=plan_dir, report_check_rel=rc_rel,
     )
@@ -504,13 +577,15 @@ with open(dst, 'w', encoding='utf-8') as f:
 print(dst)
 PY
 )
-  local claude_tpl=""
+  local claude_tpl_b64=""
   if [ "$engine" = "claude" ]; then
-    claude_tpl="$(claude_coord_prompt_template)"
+    claude_tpl_b64="$(claude_coord_prompt_template | base64 | tr -d '\r\n')"
   fi
-  vm_exec_user agy-coord "ENGINE=${(qq)engine} REPO=${(qq)repo} REPO_SLUG=${(qq)slug} DEFAULT_OWNER=${(qq)DEFAULT_OWNER} CLAUDE_TPL=${(qq)claude_tpl} python3 - <<'PY'
-${py_script}
-PY"
+  printf '%s\n' "${py_script}" | limactl shell --workdir / "$VM_NAME" \
+    sudo -u agy-coord -H env \
+    "ENGINE=${engine}" "REPO=${repo}" "REPO_SLUG=${slug}" \
+    "DEFAULT_OWNER=${DEFAULT_OWNER}" "CLAUDE_TPL_B64=${claude_tpl_b64}" \
+    python3 -
 }
 
 cmd_prompt() {
@@ -1227,6 +1302,8 @@ usage() {
   agy-vm start                                                  Запустить VM (остановив фоновый lima 'docker')
   agy-vm stop                                                   Остановить VM
   agy-vm status                                                 Статус VM, памяти, Docker, авторизации и tmux
+  agy-vm stats                                                  Снимок CPU/RAM (Mac + VM), PSI, top-15 RSS и docker stats
+  agy-vm top                                                    Мониторинг VM в реальном времени (btop)
   agy-vm auth <coord|exec>                                      Интерактивный вход в gh (PAT) и agy (OAuth)
   agy-vm auth claude [coord|exec|both] [--console]              Авторизация резервного Claude Code CLI (по умолч. оба контура)
   agy-vm auth grok [coord|exec|both] [--key|--device-auth]      Авторизация Grok Build (grok login в ~/.grok или --key в keyring)
@@ -1251,6 +1328,8 @@ case "$SUBCMD" in
   start)                     cmd_start "$@" ;;
   stop)                      cmd_stop "$@" ;;
   status)                    cmd_status "$@" ;;
+  stats)                     cmd_stats "$@" ;;
+  top)                       cmd_top "$@" ;;
   init)                      cmd_init "$@" ;;
   trust)                     cmd_trust "$@" ;;
   prompt)                    cmd_prompt "$@" ;;

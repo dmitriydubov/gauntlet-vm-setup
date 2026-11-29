@@ -74,26 +74,46 @@ python3 "${SCRIPT_DIR}/scripts/generate-settings.py" --host-mac
 
 mkdir -p "$HOME/.gemini"
 chmod 0700 "$HOME/.gemini"
-HOST_GEMINI_MD="$HOME/.gemini/GEMINI.md"
-GEMINI_RULE_MARKER="# Глобальные технические ограничения стриминга Antigravity CLI"
-if [ ! -f "$HOST_GEMINI_MD" ] || ! grep -Fq "$GEMINI_RULE_MARKER" "$HOST_GEMINI_MD" 2>/dev/null; then
-  if [ -f "$HOST_GEMINI_MD" ] && [ ! -f "${HOST_GEMINI_MD}.bak" ]; then
-    cp -p "$HOST_GEMINI_MD" "${HOST_GEMINI_MD}.bak"
-    chmod 0600 "${HOST_GEMINI_MD}.bak"
-  fi
-  [ -s "$HOST_GEMINI_MD" ] && printf '\n' >> "$HOST_GEMINI_MD"
-  cat <<'EOF' >> "$HOST_GEMINI_MD"
-# Глобальные технические ограничения стриминга Antigravity CLI
-- Шлюз CloudCode разрывает соединение (unexpected EOF), если генерация одного вызова инструмента занимает больше 60 секунд без отправки токенов.
-- НИКОГДА не передавай больше 80 строк текста за один вызов write_to_file или replace_file_content.
-- При создании нового крупного файла (>80 строк) сначала создай базовый каркас до 80 строк через write_to_file, затем дописывай остальные разделы последовательными вызовами replace_file_content по 60-80 строк.
-- При вычитке или редактировании длинных файлов всегда разбивай правки на несколько коротких вызовов replace_file_content (до 70-80 строк каждый).
-EOF
-  echo "  Updated: ${HOST_GEMINI_MD} (<= 80 lines per tool call rule)"
-else
-  echo "  Already configured: ${HOST_GEMINI_MD}"
-fi
-chmod 0600 "$HOST_GEMINI_MD"
+python3 - <<'PY'
+import os, re, shutil
+
+path = os.path.expanduser("~/.gemini/GEMINI.md")
+header = "# Глобальные технические ограничения стриминга Antigravity CLI"
+block = (
+    f"{header}\n"
+    "- Шлюз CloudCode разрывает соединение (unexpected EOF), если генерация одного вызова инструмента занимает больше 60 секунд без отправки токенов.\n"
+    "- НИКОГДА не передавай больше 120 строк текста за один вызов write_to_file или replace_file_content.\n"
+    "- При создании нового крупного файла (>120 строк) сначала создай базовый каркас до 120 строк через write_to_file, затем дописывай остальные разделы последовательными вызовами replace_file_content по 60-120 строк.\n"
+    "- При вычитке или редактировании длинных файлов всегда разбивай правки на несколько коротких вызовов replace_file_content (до 70-120 строк каждый).\n"
+)
+
+existed = os.path.exists(path)
+existing = ""
+if existed:
+    with open(path, "r", encoding="utf-8") as f:
+        existing = f.read()
+
+if header in existing:
+    pattern = re.compile(r"(?ms)^" + re.escape(header) + r"\n.*?(?=^# |\Z)")
+    new_text = pattern.sub(block, existing, count=1)
+else:
+    prefix = existing.rstrip() + ("\n\n" if existing.strip() else "")
+    new_text = prefix + block
+
+if not existed or new_text != existing:
+    if existed and not os.path.exists(f"{path}.bak"):
+        shutil.copy2(path, f"{path}.bak")
+        os.chmod(f"{path}.bak", 0o600)
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(new_text)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    print(f"  Updated: {path} (<= 120 lines per tool call rule)")
+else:
+    os.chmod(path, 0o600)
+    print(f"  Already configured: {path}")
+PY
 
 echo ""
 echo "==> [3/7] Configuring persistent macOS TCP keepalive LaunchDaemon (25s idle / 10s interval)"
@@ -201,8 +221,8 @@ echo ""
 echo "==> [7/7] Running idempotent VM provisioning (system, Testcontainers images, users)"
 limactl shell --workdir / "$VM_NAME" sudo /usr/local/share/agy-setup/provision-system.sh
 limactl shell --workdir / "$VM_NAME" sudo /usr/local/share/agy-setup/preload-images.sh
-limactl shell --workdir / "$VM_NAME" sudo -iu agy-coord /usr/local/share/agy-setup/setup-user.sh coord
-limactl shell --workdir / "$VM_NAME" sudo -iu agy-exec /usr/local/share/agy-setup/setup-user.sh exec
+limactl shell --workdir / "$VM_NAME" sudo -u agy-coord -H bash -l /usr/local/share/agy-setup/setup-user.sh coord
+limactl shell --workdir / "$VM_NAME" sudo -u agy-exec -H bash -l /usr/local/share/agy-setup/setup-user.sh exec
 
 cat <<'CHECKLIST'
 

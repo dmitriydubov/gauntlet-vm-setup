@@ -70,14 +70,14 @@ cd ~/vm-setup
 1. Проверит наличие `limactl`, `python3` и `agy` на Mac.
 2. Настроит хостовый Mac:
    - `~/.gemini/antigravity-cli/settings.json` через `scripts/generate-settings.py --host-mac` (`.bak`-копия `0600`, `"toolPermission": "request-review"`, 86 доменов документации без удаления существующих правил);
-   - глобальный `~/.gemini/GEMINI.md` с анти-таймаут правилом 60s (лимит `<= 80` строк за один вызов `write_to_file` / `replace_file_content`, поэтапное дописывание крупных файлов кусками по 60–80 строк).
+   - глобальный `~/.gemini/GEMINI.md` с анти-таймаут правилом 60s (лимит `<= 120` строк за один вызов `write_to_file` / `replace_file_content`, поэтапное дописывание крупных файлов кусками по 60–120 строк).
 3. Установит постоянный `/Library/LaunchDaemons/com.local.tcpkeepalive.plist` (`net.inet.tcp.keepidle=25000`, `net.inet.tcp.keepintvl=10000`) и сразу применит параметры через `sysctl` (флаг `--skip-keepalive` позволяет пропустить этот шаг).
 4. Создаст симлинк `~/vm-setup/bin/agy-vm -> ~/.local/bin/agy-vm`.
 5. Создаст и запустит VM `agy-gauntlet` из `agy-gauntlet.lima.yaml` (`mounts: []`, `hostLoopback: false`, `forwardAgent: false` — полная изоляция от диска и сети Mac).
 6. Передаст скрипты провижининга в `/usr/local/share/agy-setup` внутри VM и выполнит:
-   - `provision-system.sh`: `sysctl` (включая TCP keepalive и `inotify`), OpenJDK 21 + 25, Node.js 22 LTS + Corepack, Docker Engine (`CgroupDriver=systemd`), `gh`, `bubblewrap`, `ripgrep`, `poppler-utils`, `tmux`, `gnome-keyring`, `@xai-official/grok`, `@openai/codex`, изолированных пользователей без `sudo` (`agy-coord`, `agy-exec`, `chmod 0700`) и утилиты `/usr/local/bin/agy-{unlock-keyring,trust,as,card-check}`;
+   - `provision-system.sh`: `sysctl` (включая TCP keepalive и `inotify`), OpenJDK 21 + 25, Node.js 22 LTS + Corepack, Docker Engine (`CgroupDriver=systemd`), `gh`, `btop`, `bubblewrap`, `ripgrep`, `poppler-utils`, `tmux`, `gnome-keyring`, `@xai-official/grok`, `@openai/codex`, изолированных пользователей без `sudo` (`agy-coord`, `agy-exec`, `chmod 0700`) и утилиты `/usr/local/bin/agy-{unlock-keyring,trust,as,card-check}`;
    - `preload-images.sh`: предзагрузка Docker-образов Testcontainers (`postgres`, `rabbitmq`, `ryuk`, `minio`) + проверка `docker pause/unpause` и запуска RabbitMQ на ARM64;
-   - `setup-user.sh coord` и `setup-user.sh exec`: установка нативных `agy` и `claude`, генерация конфигов (`"toolPermission": "always-proceed"`, `"agentMode": "accept-edits"`, полный список `permissions.deny`, расширенный allowlist штатных утилит в `~/.claude/settings.json`) и запись глобального `~/.gemini/GEMINI.md` (`<= 80` строк за вызов) в обоих контурах.
+   - `setup-user.sh coord` и `setup-user.sh exec`: установка нативных `agy` и `claude`, очистка `~/.gradle/gradle.properties` от жёстко зашитых `gauntlet.gherkinShards` / `gauntlet.pitThreads` (параллелизм вычисляется динамически через `host_sizing.py`), генерация конфигов (`"toolPermission": "always-proceed"`, `"agentMode": "accept-edits"`, полный список `permissions.deny`, расширенный allowlist штатных утилит в `~/.claude/settings.json`) и запись глобального `~/.gemini/GEMINI.md` (`<= 120` строк за вызов) в обоих контурах.
 
 > Если нужно обновить только настройки хостового Mac и симлинк без провижининга VM:
 > ```zsh
@@ -134,7 +134,7 @@ agy-vm status
 Шлюз CloudCode и многие VPN-туннели/NAT обрывают соединение (`Model unavailable` / `unexpected EOF`), если в течение 60 секунд нет сетевой активности или модель слишком долго генерирует один гигантский вызов инструмента без отправки токенов. Защита настроена на двух уровнях автоматически скриптами `./bootstrap-mac.sh` и `scripts/setup-user.sh`:
 
 ### 6.1. Глобальное правило `~/.gemini/GEMINI.md` (Mac + оба контура VM)
-На хостовом Mac (`./bootstrap-mac.sh`) и внутри VM у `agy-coord` / `agy-exec` (`scripts/setup-user.sh`) записывается `~/.gemini/GEMINI.md` (права `0600`) с лимитом `<= 80` строк на один вызов `write_to_file` / `replace_file_content` и поэтапным дописыванием крупных файлов кусками по 60–80 строк.
+На хостовом Mac (`./bootstrap-mac.sh`) и внутри VM у `agy-coord` / `agy-exec` (`scripts/setup-user.sh`) записывается `~/.gemini/GEMINI.md` (права `0600`) с лимитом `<= 120` строк на один вызов `write_to_file` / `replace_file_content` и поэтапным дописыванием крупных файлов кусками по 60–120 строк.
 
 ### 6.2. Постоянный TCP keepalive (VM + macOS `LaunchDaemon`)
 1. **Внутри VM** параметры прописаны постоянно в `/etc/sysctl.d/99-gauntlet.conf`:
@@ -257,11 +257,10 @@ agy-vm step project-b m01 -c
 ```zsh
 agy-vm start          # запустить VM (гасит фоновый lima 'docker', если он запущен)
 agy-vm status         # статус VM, памяти, Docker, авторизаций и активных tmux-сессий
+agy-vm stats          # снимок CPU/RAM (Mac + VM), PSI, free -h, топ-15 процессов по RSS и docker stats
+agy-vm top            # мониторинг CPU / RAM / дисков / процессов VM в реальном времени (btop)
 agy-vm stop           # остановить VM после работы и вернуть RAM хостовому Mac
 agy-vm trust [repo]   # пересобрать trustedWorkspaces (agy) и точечное доверие ~/.codex/config.toml
-
-# Мониторинг CPU / RAM / дисков / процессов VM в реальном времени (btop):
-limactl shell agy-gauntlet bash -c 'command -v btop >/dev/null || sudo apt-get install -y -qq btop; exec btop'
 ```
 
 Если вы обновили репозиторий `~/vm-setup` (`git pull`), повторно прогоните `./bootstrap-mac.sh` — он идемпотентно обновит настройки Mac, скрипты внутри VM и конфиги обоих пользователей, не удаляя клонированные проекты, историю сессий и сохранённые авторизации.

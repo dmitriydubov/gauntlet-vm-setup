@@ -18,7 +18,6 @@ export PATH="\$HOME/.local/bin:\$PATH"
 export JAVA_HOME="${JAVA_21_HOME}"
 export GAUNTLET_GATE_JAVA_HOME="${JAVA_21_HOME}"
 export ORG_GRADLE_PROJECT_publicRepositories=true
-export GAUNTLET_GRADLE_ARGS="-Pgauntlet.gherkinShards=4"
 export AGY_CLI_AUTO_COMPACT_OVERRIDE="80%"
 export AGY_CLI_DISABLE_AUTO_UPDATE=true
 export COREPACK_ENABLE_DOWNLOAD_PROMPT=0
@@ -38,16 +37,43 @@ EOF
 
 chmod 0600 "$HOME/.agy_env"
 
-echo "==> [${USER_NAME}] Configuring ~/.gradle/gradle.properties"
+echo "==> [${USER_NAME}] Configuring ~/.gradle/gradle.properties (stripping hardcoded gauntlet shard/thread keys)"
 mkdir -p "$HOME/.gradle"
-cat <<'EOF' > "$HOME/.gradle/gradle.properties"
-publicRepositories=true
-gauntlet.gherkinShards=4
-org.gradle.parallel=true
-org.gradle.workers.max=8
-org.gradle.vfs.watch=true
-EOF
-chmod 0600 "$HOME/.gradle/gradle.properties"
+python3 - <<'PY'
+import os, re
+
+path = os.path.expanduser("~/.gradle/gradle.properties")
+strip_re = re.compile(r"^\s*gauntlet\.(?:gherkinShards|pitThreads)\s*[=:]")
+defaults = [
+    ("publicRepositories", "true"),
+    ("org.gradle.parallel", "true"),
+    ("org.gradle.workers.max", "8"),
+    ("org.gradle.vfs.watch", "true"),
+]
+default_keys = {k for k, _ in defaults}
+
+kept = []
+seen = set()
+if os.path.exists(path):
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            if strip_re.match(line):
+                continue
+            m = re.match(r"^\s*([A-Za-z0-9_.-]+)\s*[=:]", line)
+            if m and m.group(1) in default_keys:
+                seen.add(m.group(1))
+            kept.append(line.rstrip("\n"))
+
+for k, v in defaults:
+    if k not in seen:
+        kept.append(f"{k}={v}")
+
+tmp = f"{path}.tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    f.write("\n".join(kept).rstrip("\n") + "\n")
+os.chmod(tmp, 0o600)
+os.replace(tmp, path)
+PY
 
 # Install agy FIRST so if its installer creates ~/.bash_profile, we hook ~/.bash_profile too!
 mkdir -p "$HOME/projects" "$HOME/.local/bin"
@@ -121,20 +147,41 @@ mkdir -p "$HOME/.codex" "$HOME/.gemini"
 chmod 0700 "$HOME/.codex" "$HOME/.gemini"
 python3 /usr/local/share/agy-setup/generate-settings.py "$ROLE"
 
-# Global anti-60s streaming EOF rule for Antigravity CLI (~/.gemini/GEMINI.md)
-GEMINI_MD="$HOME/.gemini/GEMINI.md"
-GEMINI_RULE_MARKER="# Глобальные технические ограничения стриминга Antigravity CLI"
-if [ ! -f "$GEMINI_MD" ] || ! grep -Fq "$GEMINI_RULE_MARKER" "$GEMINI_MD" 2>/dev/null; then
-  [ -s "$GEMINI_MD" ] && printf '\n' >> "$GEMINI_MD"
-  cat <<'EOF' >> "$GEMINI_MD"
-# Глобальные технические ограничения стриминга Antigravity CLI
-- Шлюз CloudCode разрывает соединение (unexpected EOF), если генерация одного вызова инструмента занимает больше 60 секунд без отправки токенов.
-- НИКОГДА не передавай больше 80 строк текста за один вызов write_to_file или replace_file_content.
-- При создании нового крупного файла (>80 строк) сначала создай базовый каркас до 80 строк через write_to_file, затем дописывай остальные разделы последовательными вызовами replace_file_content по 60-80 строк.
-- При вычитке или редактировании длинных файлов всегда разбивай правки на несколько коротких вызовов replace_file_content (до 70-80 строк каждый).
-EOF
-fi
-chmod 0600 "$GEMINI_MD"
+# Global anti-60s streaming EOF rule for Antigravity CLI (~/.gemini/GEMINI.md, <= 120 lines)
+python3 - <<'PY'
+import os, re
+
+path = os.path.expanduser("~/.gemini/GEMINI.md")
+header = "# Глобальные технические ограничения стриминга Antigravity CLI"
+block = (
+    f"{header}\n"
+    "- Шлюз CloudCode разрывает соединение (unexpected EOF), если генерация одного вызова инструмента занимает больше 60 секунд без отправки токенов.\n"
+    "- НИКОГДА не передавай больше 120 строк текста за один вызов write_to_file или replace_file_content.\n"
+    "- При создании нового крупного файла (>120 строк) сначала создай базовый каркас до 120 строк через write_to_file, затем дописывай остальные разделы последовательными вызовами replace_file_content по 60-120 строк.\n"
+    "- При вычитке или редактировании длинных файлов всегда разбивай правки на несколько коротких вызовов replace_file_content (до 70-120 строк каждый).\n"
+)
+
+existing = ""
+if os.path.exists(path):
+    with open(path, "r", encoding="utf-8") as f:
+        existing = f.read()
+
+if header in existing:
+    pattern = re.compile(r"(?ms)^" + re.escape(header) + r"\n.*?(?=^# |\Z)")
+    new_text = pattern.sub(block, existing, count=1)
+else:
+    prefix = existing.rstrip() + ("\n\n" if existing.strip() else "")
+    new_text = prefix + block
+
+if not os.path.exists(path) or new_text != existing:
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(new_text)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+else:
+    os.chmod(path, 0o600)
+PY
 
 # Ensure global hooks.json is NOT created so per-project .agents/hooks.json controls Gauntlet
 rm -f "$HOME/.gemini/config/hooks.json" "$HOME/.gemini/antigravity-cli/hooks.json"

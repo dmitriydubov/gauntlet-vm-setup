@@ -18,9 +18,8 @@
 # Перед началом работы:
 agy-vm status     # проверить состояние VM, авторизацию всех CLI и открытые сессии tmux
 agy-vm start      # запустить VM, если она остановлена
-
-# Мониторинг CPU / RAM / процессов VM в реальном времени (btop, доустанавливает при первом запуске):
-limactl shell agy-gauntlet bash -c 'command -v btop >/dev/null || sudo apt-get install -y -qq btop; exec btop'
+agy-vm stats      # снимок CPU/RAM (Mac + VM), PSI, free -h, топ-15 по RSS и docker stats
+agy-vm top        # мониторинг CPU / RAM / процессов VM в реальном времени (btop)
 
 # По окончании работы (сначала штатно выйти из активных окон агентов через /exit или Ctrl+D):
 agy-vm stop       # корректно погасить VM и освободить 14 GiB RAM на Mac
@@ -146,7 +145,8 @@ agy-vm auth grok                   # device-code в ~/.grok (или: agy-vm auth
 agy-vm start                                                # запуск VM (гасит старый lima 'docker', если он запущен)
 agy-vm stop                                                 # остановка VM после работы (освобождает 14 GiB RAM)
 agy-vm status                                               # статус VM, RAM/диска, Docker, авторизации всех CLI и tmux
-limactl shell agy-gauntlet bash -c 'command -v btop >/dev/null || sudo apt-get install -y -qq btop; exec btop' # мониторинг VM в реальном времени
+agy-vm stats                                                # снимок CPU/RAM (Mac + VM), PSI, free -h, топ-15 RSS и docker stats
+agy-vm top                                                  # мониторинг VM в реальном времени (btop)
 
 # --- Подключение репозитория и доверие путей ---
 agy-vm init <owner>/project-a                               # клон в оба контура + host.properties + прогрев Gradle
@@ -204,5 +204,5 @@ agy-vm shell admin                                          # сервисный
 > [!NOTE]
 > **Профилактика `Model unavailable` (`unexpected EOF` на 60s) при работе через VPN:**
 > 1. Внутри VM `net.ipv4.tcp_keepalive_time=25` прописан постоянно в `/etc/sysctl.d/99-gauntlet.conf`, а на Mac `./bootstrap-mac.sh` ставит постоянный `/Library/LaunchDaemons/com.local.tcpkeepalive.plist` (`keepidle=25000`, `keepintvl=10000`). Проверить: `sysctl net.inet.tcp.keepidle net.inet.tcp.keepintvl`.
-> 2. Глобальный `~/.gemini/GEMINI.md` (на Mac и в обоих контурах VM) ограничивает вызовы `write_to_file` / `replace_file_content` до 80 строк.
+> 2. Глобальный `~/.gemini/GEMINI.md` (на Mac и в обоих контурах VM) ограничивает вызовы `write_to_file` / `replace_file_content` до 120 строк.
 > 3. Не копите 200+ шагов в одной сессии без `/compact` (для исполнителя шага это выполняется само собой — каждый шаг открывается в свежей пустой сессии `agy-vm step`).
