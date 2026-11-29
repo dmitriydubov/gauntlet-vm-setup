@@ -14,6 +14,10 @@ import os
 import re
 import shutil
 import sys
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
 
 DOMAINS = [
     "brew.sh",
@@ -345,19 +349,62 @@ def ensure_grok_config(home: str) -> str:
         with open(cfg_path, "r", encoding="utf-8") as f:
             existing_text = f.read()
 
-    if "[compat.claude]" not in existing_text:
-        prefix = existing_text.rstrip() + ("\n\n" if existing_text.strip() else "")
-        new_text = prefix + "[compat.claude]\nhooks = false\n"
-    else:
-        # Ensure hooks = false under [compat.claude]
-        new_text = re.sub(
-            r"(\[compat\.claude\]\s*\n(?:[^\[]*?))hooks\s*=\s*(?:true|false)",
-            r"\1hooks = false",
-            existing_text,
-            flags=re.S,
-        )
-        if "hooks = false" not in new_text:
-            new_text = existing_text.replace("[compat.claude]", "[compat.claude]\nhooks = false", 1)
+    # Desired keys per TOML table (additive merge; never sets max_timeout_secs)
+    desired = [
+        ("compat.claude", [("hooks", "false")]),
+        ("subagents", [("max_depth", "1")]),
+        ("features", [("subagent_model_inheritance", "true")]),
+        ("models", [("default", '"grok-4.7"'), ("default_reasoning_effort", '"high"')]),
+        ("toolset.bash", [("timeout_secs", "1800")]),
+    ]
+
+    preamble: list[str] = []
+    blocks: list[tuple[str, list[str]]] = []
+    cur_hdr = None
+    cur_lines: list[str] = []
+    for line in existing_text.splitlines(keepends=True):
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            if cur_hdr is not None:
+                blocks.append((cur_hdr, cur_lines))
+            cur_hdr = s
+            cur_lines = [line]
+        elif cur_hdr is None:
+            preamble.append(line)
+        else:
+            cur_lines.append(line)
+    if cur_hdr is not None:
+        blocks.append((cur_hdr, cur_lines))
+
+    for table, kvs in desired:
+        hdr = f"[{table}]"
+        idx = next((i for i, (h, _) in enumerate(blocks) if h == hdr), None)
+        if idx is None:
+            blines = [f"{hdr}\n"] + [f"{k} = {v}\n" for k, v in kvs]
+            blocks.append((hdr, blines))
+        else:
+            body = "".join(blocks[idx][1])
+            for k, v in kvs:
+                key_re = re.compile(rf"(?m)^(\s*{re.escape(k)}\s*=\s*).*$")
+                if key_re.search(body):
+                    body = key_re.sub(lambda m, val=v: m.group(1) + val, body, count=1)
+                else:
+                    if not body.endswith("\n"):
+                        body += "\n"
+                    body += f"{k} = {v}\n"
+            blocks[idx] = (hdr, [body])
+
+    parts: list[str] = []
+    pre_text = "".join(preamble).rstrip()
+    if pre_text:
+        parts.append(pre_text)
+    for _, blines in blocks:
+        btext = "".join(blines).strip()
+        if btext:
+            parts.append(btext)
+    new_text = "\n\n".join(parts) + "\n"
+    if tomllib is not None:
+        tomllib.loads(new_text)
 
     tmp = f"{cfg_path}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:

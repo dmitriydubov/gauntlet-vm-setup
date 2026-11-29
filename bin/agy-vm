@@ -99,6 +99,13 @@ normalize_codex_model() {
   esac
 }
 
+normalize_grok_model() {
+  case "$1" in
+    grok|4.7) echo "grok-4.7" ;;
+    *)        echo "$1" ;;
+  esac
+}
+
 ensure_vm_running() {
   local st
   st="$(limactl list "$VM_NAME" --format '{{.Status}}' 2>/dev/null || true)"
@@ -177,7 +184,11 @@ cmd_status() {
         echo "agy:    $(agy --version)"
         echo "claude: $(claude --version 2>/dev/null || echo not-installed) | $(claude auth status 2>/dev/null | jq -r "\"loggedIn=\\(.loggedIn) (\\(.authMethod))\"" 2>/dev/null || echo unknown)"
         _grok_auth="none"
-        if [ -n "${XAI_API_KEY:-}" ]; then _grok_auth="keyring(XAI_API_KEY)"; elif find ~/.grok -maxdepth 2 -type f ! -name "config.toml" 2>/dev/null | grep -q .; then _grok_auth="~/.grok"; fi
+        if [ -n "${XAI_API_KEY:-}" ]; then
+          _grok_auth="keyring(XAI_API_KEY)"
+        elif [ -s "$HOME/.grok/auth.json" ]; then
+          _grok_auth="loggedIn (~/.grok/auth.json)"
+        fi
         echo "grok:   $(grok --version 2>/dev/null || echo not-installed) | auth=${_grok_auth}"
         _codex_ver="$(codex --version 2>/dev/null || echo not-installed)"
         _codex_auth="$(codex login status 2>&1 | head -n 1 | tr -d "\r" || true)"
@@ -356,7 +367,7 @@ GW_EOF
     rm -rf \"\$COORD_DIR\"/*/build \"\$COORD_DIR\"/build
   "
 
-  for _eng in agy claude codex; do
+  for _eng in agy claude codex grok; do
     if _p="$(render_coord_prompt "$_eng" "${repo}" "${slug}" 2>/dev/null | tail -n 1 | tr -d '\r')"; then
       echo "Сформирован промпт координатора [${_eng}]: ${_p}"
     fi
@@ -462,6 +473,7 @@ claude_coord_prompt_template() {
    - Claude Code: `agy-vm claude-exec {repo} <id> <branch> [high|xhigh|max] [model]`
    - Antigravity: `agy-vm step {repo} <id> <branch> [high|xhigh] [model]`
    - Codex CLI: `agy-vm codex-exec {repo} <id> <branch> [high|xhigh] [model]`
+   - Grok Build: `agy-vm grok-exec {repo} <id> <branch> [high|xhigh] [model]`
 6. Контроль PR: проверяй `gh pr checks <N>` и `gh pr view <N> --comments`. Замечания внешнего ревьюера разбирает сессия шага (ответ «Ответ Claude Code на комментарий <ревьюер>»); спорные — проверь карточкой 4.6. Не больше двух раундов замечаний (`дефект` vs `правило`), счёт раундов — в плане.
 7. После мержа: выполни `git fetch origin && git worktree add ../verify origin/<основная>` (вне рабочей копии координатора), прогони `./gradlew gauntlet --continue --console=plain` в модулях (`{modules_str}`, Docker поднят), занеси строки `> Task …`, итог прогона и сверку кода против PR/спецификации в `{plan_file}`, затем удали worktree (`git worktree remove ../verify`).
 
@@ -472,6 +484,40 @@ claude_coord_prompt_template() {
 - **Сверка и приёмка:** сохрани каждый отчёт карточки в `{plan_dir}/precheck/step-<N>/<карточка>.report.md` и проверь механически:
   `python3 -I {report_check_rel} --run {plan_dir}/precheck/step-<N>/<карточка>.report.md` (для внешней копии добавь `--repo <копия>`).
   Дополнительно выборочно перепроверь минимум одно утверждение из каждого отчёта сам; не больше двух возвратов на карточку. В план и промпт шага включай факты только с пометками «доказано (как)», «опровергнуто» или «не проверено».
+EOF
+}
+
+grok_coord_prompt_template() {
+  cat <<'EOF'
+Ты — координатор серии задач по методу gauntlet в репозитории {repo_slug}, модуль(и): {modules_str}, в Grok Build CLI (`grok-4.7`). Слово запуска — `coordinate`.
+Общий план серии — файл `{plan_file}`; артефакты пред-проверки клади в `{plan_dir}/precheck/`.
+
+## Кто ты и чего не делаешь
+- Ведёшь план серии, формулируешь задачу для Jira, проводишь пред-проверку (4.1–4.4), готовишь промпт сессии шага, проверяешь PR и результат после мержа. Продакшен-код не пишешь.
+- Не мержишь PR и не просишь мержить. Сессию исполнителя запускает владелец.
+- Любой факт в плане и промпте шага должен пройти приёмку по доказательствам; остальное — с пометкой «не проверено».
+
+## 0. Старт и среда
+1. Первой командой в сессии прочитай статус хуков:
+   `cat "$(git rev-parse --git-path gauntlet-hook/grok-status.txt)"`
+   Приведи эту строку владельцу. Если файла нет (например, в репозитории нет `.grok/` оверлея) — явно сообщи об этом владельцу первой строкой, прочитай `CLAUDE.md` и `gauntlet/CLAUDE.md` целиком и веди работу по разделу 3 «Без хуков».
+2. Прочитай `{plan_file}` и последний отчёт. Проверь `gauntlet/config/gauntlet.properties` (`module={modules_str}`, `subagents.route`) и окружение (`ORG_GRADLE_PROJECT_publicRepositories=true`, `GAUNTLET_GUARD` не `off` в сессиях шагов) и запиши параметры среды в план.
+3. Жди команды владельца на первую задачу.
+
+## 1. Цикл одной задачи
+1. Владелец сообщает о закрытии предыдущего шага: проверь merge (`gh pr view <N> --json state,mergedAt,mergeCommit`), выполни `git fetch origin`, запиши итог шага в `{plan_file}` (PR, что вошло, остатки/открытые вопросы).
+2. Выдай в чат задачу для Jira простым языком (Тема / Описание с критериями приёмки / Трудозатраты). Если `subagents.route=ask`, этим же сообщением спроси владельца о маршруте read-only карточек и дождись ответа.
+3. Проведи пред-проверку 4.1–4.4 (раздел 2 ниже), сохрани сводку в `{plan_dir}/precheck/step-<N>.md`. Если меняются объём или оценка — выдай дополнение и вопросы нумерованным списком с рекомендацией.
+4. Дай рекомендацию модели и уровня effort для сессии шага с обоснованием; решает владелец.
+5. Собери промпт исполнителя по приложению D метода (ветка, правила сессии Grok Build, задача, факты пред-проверки с пометками, черновик Gherkin, таблица решений, цели unit-тестов, «вне задачи», непрерывный переход к шагам 5–8 после «да» владельца на спецификации, ответ внешнему ревьюеру в формате «Ответ Grok Build на комментарий <ревьюер>»), сохрани в `{plan_dir}/precheck/step-<N>-prompt.md` и **выведи готовый промпт целиком одним блоком кода прямо в чат** вместе с пустой командой запуска на Mac:
+   `agy-vm grok-exec {repo} <step> <branch> <effort>`
+6. Контроль PR: проверяй `gh pr checks <N>` и `gh pr view <N> --comments`. Замечания внешнего ревьюера разбирает сессия шага (ответ «Ответ Grok Build на комментарий <ревьюер>»); спорные — проверь карточкой 4.6. Не больше двух раундов замечаний (`дефект` vs `правило`), счёт раундов — в плане.
+7. После мержа: выполни `git fetch origin && git worktree add ../verify origin/<основная>` (вне рабочей копии координатора), прогони `./gradlew gauntlet --continue --console=plain` в модулях (`{modules_str}`, Docker поднят), занеси строки `> Task …`, итог прогона и сверку кода против PR/спецификации в `{plan_file}`, затем удали worktree (`git worktree remove ../verify`).
+
+## 2. Пред-проверка (4.1–4.4) и приёмка отчётов
+- **При наличии `.grok/agents/gauntlet-card-*.md`:** вызывай карточки (`gauntlet-card-map`, `gauntlet-card-framework`, `gauntlet-card-critic`, `gauntlet-card-refuter`) через `spawn_subagent` и жди **всех** через `wait_commands_or_subagents` (`mode: "wait_all"`) или `get_command_or_subagent_output` (`timeout_ms > 0`), обязательно дочитывая хвост при обрезке на 16 000 байт (`[output truncated: …]`).
+- **Если `.grok/agents/gauntlet-card-*.md` нет (или выбран внешний маршрут):** используй внешний read-only маршрут по `subagents.route` (`gauntlet/subagents.md`, раздел 5) в отдельной копии `git worktree add --detach <копия> <ревизия>` (вне репозитория и не в `/tmp`).
+- **Сверка и приёмка:** проверь отчёты (`python3 -I {report_check_rel} --run ...`) и выборочно перепроверь минимум одно утверждение из каждого отчёта сам; не больше двух возвратов на карточку.
 EOF
 }
 
@@ -528,6 +574,7 @@ out_names = {
     'agy': 'coordinator-prompt.ready.md',
     'claude': 'coordinator-prompt-claude.ready.md',
     'codex': 'coordinator-prompt-codex.ready.md',
+    'grok': 'coordinator-prompt-grok.ready.md',
 }
 dst = os.path.join(plan_dir, out_names[engine])
 
@@ -553,6 +600,38 @@ if engine in ('agy', 'codex'):
             text = text.replace(target, f'в репозитории {repo_slug}, модуль(и): {modules_str} (', 1)
         else:
             text = f'<!-- модули: {modules_str} -->\n' + text
+elif engine == 'grok':
+    src = os.path.join(coord_dir, 'gauntlet/adapters/grok/coordinator.md')
+    if os.path.isfile(src):
+        with open(src, 'r', encoding='utf-8') as f:
+            raw = f.read()
+        text = (
+            raw.replace('<owner/repo>', repo_slug)
+               .replace('<модули>', modules_str)
+               .replace('<путь к файлу плана у владельца>', plan_file)
+               .replace('<путь к плану>', plan_file)
+               .replace('<каталог плана>', plan_dir)
+        )
+        grok_extra = (
+            "\n\n## Правила среды Grok Build в VM (`agy-vm`)\n"
+            "- Первой командой в сессии выполни `cat \"$(git rev-parse --git-path gauntlet-hook/grok-status.txt)\"`; "
+            "если файла нет (репозиторий без `.grok/` оверлея) — сообщи об этом владельцу и веди работу по разделу 3 «Без хуков».\n"
+            "- При наличии `.grok/agents/gauntlet-card-*.md` запускай их через `spawn_subagent` и жди всех через "
+            "`wait_commands_or_subagents` (`mode: \"wait_all\"`) или `get_command_or_subagent_output` (`timeout_ms > 0`), "
+            "дочитывая хвост при обрезке на 16 000 байт; иначе используй внешний read-only маршрут по `subagents.route`.\n"
+            f"- В промпте шага обязательно укажи правила сессии Grok Build, непрерывный переход к шагам 5–8 после «да» на спецификации, "
+            f"ответ ревьюеру «Ответ Grok Build на комментарий <ревьюер>» и пустую команду запуска `agy-vm grok-exec {repo} <step> <branch> <effort>`.\n"
+        )
+        text = text.rstrip() + grok_extra
+    else:
+        rc_rel = 'gauntlet/tools/report_check.py'
+        if not os.path.isfile(os.path.join(coord_dir, rc_rel)) and os.path.isfile(os.path.join(coord_dir, 'gauntlet/hooks/report_check.py')):
+            rc_rel = 'gauntlet/hooks/report_check.py'
+        grok_tpl_raw = base64.b64decode(os.environ['GROK_TPL_B64']).decode('utf-8')
+        text = grok_tpl_raw.format(
+            repo=repo, repo_slug=repo_slug, modules_str=modules_str,
+            plan_file=plan_file, plan_dir=plan_dir, report_check_rel=rc_rel,
+        )
 else:
     if not os.path.isfile(os.path.join(coord_dir, 'gauntlet/CLAUDE.md')):
         print(f"Файл {coord_dir}/gauntlet/CLAUDE.md не найден (проект без Gauntlet).", file=sys.stderr)
@@ -569,12 +648,13 @@ else:
 handoff_rule = (
     "\n\n## Правило передачи промпта исполнителю в изолированной VM (`agy-vm`)\n"
     f"- Контуры координатора (`agy-coord`, где лежит `{plan_dir}`) и исполнителя (`agy-exec`) изолированы правами ОС (`chmod 0700`): исполнитель не имеет доступа к файлам в `{plan_dir}`.\n"
-    f"- Команды запуска исполнителя (`agy-vm step`, `agy-vm claude-exec`, `agy-vm codex-exec`) для любого репозитория (`{repo}` и др.) **всегда** открывают чистую интерактивную сессию с пустым полем ввода без передачи промпта аргументом командной строки.\n"
+    f"- Команды запуска исполнителя (`agy-vm step`, `agy-vm claude-exec`, `agy-vm codex-exec`, `agy-vm grok-exec`) для любого репозитория (`{repo}` и др.) **всегда** открывают чистую интерактивную сессию с пустым полем ввода без передачи промпта аргументом командной строки.\n"
     f"- **Обязательно:** сохранив промпт шага в `{plan_dir}/precheck/step-<N>-prompt.md`, **выведи готовый промпт сессии шага целиком одним блоком кода прямо в чат** (без сокращений и ссылок «см. файл»), чтобы владелец скопировал его и вставил вручную в пустое окно исполнителя.\n"
     f"- **Запрещено** предлагать конструкцию `\"$(cat {plan_dir}/.../step-<N>-prompt.md)\"`, перенаправление `< ...step-<N>-prompt.md` или передачу промпта аргументом командной строки при запуске CLI (в том числе вместо интерактивного старта из шаблонов). Всегда давай владельцу чистую команду запуска пустого окна на Mac:\n"
     f"  - Antigravity: `agy-vm step {repo} <id> <branch> [high|xhigh] [model]`\n"
     f"  - Claude Code: `agy-vm claude-exec {repo} <id> <branch> [high|xhigh|max] [model]`\n"
     f"  - Codex CLI: `agy-vm codex-exec {repo} <id> <branch> [high|xhigh] [model]`\n"
+    f"  - Grok Build: `agy-vm grok-exec {repo} <id> <branch> [high|xhigh] [model]`\n"
 )
 text = text.rstrip() + handoff_rule
 
@@ -583,14 +663,16 @@ with open(dst, 'w', encoding='utf-8') as f:
 print(dst)
 PY
 )
-  local claude_tpl_b64=""
+  local claude_tpl_b64="" grok_tpl_b64=""
   if [ "$engine" = "claude" ]; then
     claude_tpl_b64="$(claude_coord_prompt_template | base64 | tr -d '\r\n')"
+  elif [ "$engine" = "grok" ]; then
+    grok_tpl_b64="$(grok_coord_prompt_template | base64 | tr -d '\r\n')"
   fi
   printf '%s\n' "${py_script}" | limactl shell --workdir / "$VM_NAME" \
     sudo -u agy-coord -H env \
     "ENGINE=${engine}" "REPO=${repo}" "REPO_SLUG=${slug}" \
-    "DEFAULT_OWNER=${DEFAULT_OWNER}" "CLAUDE_TPL_B64=${claude_tpl_b64}" \
+    "DEFAULT_OWNER=${DEFAULT_OWNER}" "CLAUDE_TPL_B64=${claude_tpl_b64}" "GROK_TPL_B64=${grok_tpl_b64}" \
     python3 -
 }
 
@@ -602,19 +684,20 @@ cmd_prompt() {
       --agy)    engine="agy"; shift ;;
       --claude) engine="claude"; shift ;;
       --codex)  engine="codex"; shift ;;
+      --grok)   engine="grok"; shift ;;
       --engine)
         if [ $# -lt 2 ]; then
-          echo "Ошибка: флаг --engine требует значение (agy|claude|codex)." >&2
+          echo "Ошибка: флаг --engine требует значение (agy|claude|codex|grok)." >&2
           exit 1
         fi
         case "$2" in
-          agy|claude|codex) engine="$2"; shift 2 ;;
-          *) echo "Ошибка: неизвестный движок '$2' (ожидается agy|claude|codex)." >&2; exit 1 ;;
+          agy|claude|codex|grok) engine="$2"; shift 2 ;;
+          *) echo "Ошибка: неизвестный движок '$2' (ожидается agy|claude|codex|grok)." >&2; exit 1 ;;
         esac
         ;;
       --) shift; break ;;
       -*)
-        echo "Использование: agy-vm prompt [--agy|--claude|--codex] [repo]" >&2
+        echo "Использование: agy-vm prompt [--agy|--claude|--codex|--grok] [repo]" >&2
         exit 1
         ;;
       *) break ;;
@@ -637,10 +720,14 @@ cmd_coord() {
     shift; cmd_claude_coord "$@"; return
   elif [ "${1:-}" = "--codex" ]; then
     shift; cmd_codex_coord "$@"; return
+  elif [ "${1:-}" = "--grok" ]; then
+    shift; cmd_grok_coord "$@"; return
   elif [ "${1:-}" = "--engine" ] && [ "${2:-}" = "claude" ]; then
     shift 2; cmd_claude_coord "$@"; return
   elif [ "${1:-}" = "--engine" ] && [ "${2:-}" = "codex" ]; then
     shift 2; cmd_codex_coord "$@"; return
+  elif [ "${1:-}" = "--engine" ] && [ "${2:-}" = "grok" ]; then
+    shift 2; cmd_grok_coord "$@"; return
   fi
   ensure_vm_running
   local repo="$DEFAULT_REPO"
@@ -836,15 +923,97 @@ cmd_codex_coord() {
   "
 }
 
+cmd_grok_coord() {
+  ensure_vm_running
+  local repo="$DEFAULT_REPO" model="grok-4.7" effort="xhigh"
+  local resume_mode="" resume_id=""
+  local extra_args=() pos=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --) shift; extra_args+=("$@"); break ;;
+      -c|--continue) resume_mode="last"; shift ;;
+      -r|--resume)
+        if [ $# -lt 2 ]; then echo "Ошибка: флаг $1 требует <session_id>." >&2; exit 1; fi
+        resume_mode="id"; resume_id="$2"; shift 2 ;;
+      -*) extra_args+=("$1"); shift ;;
+      *)  pos+=("$1"); shift ;;
+    esac
+  done
+
+  if [ ${#pos[@]} -ge 1 ]; then
+    case "${pos[1]}" in
+      grok|4.7|grok-*)
+        model="$(normalize_grok_model "${pos[1]}")"
+        if [ ${#pos[@]} -ge 2 ]; then effort="${pos[2]}"; fi
+        ;;
+      low|medium|high|xhigh|max)
+        effort="${pos[1]}"
+        if [ ${#pos[@]} -ge 2 ]; then model="$(normalize_grok_model "${pos[2]}")"; fi
+        ;;
+      *)
+        repo="${pos[1]##*/}"
+        if [ ${#pos[@]} -ge 2 ]; then
+          case "${pos[2]}" in
+            low|medium|high|xhigh|max)
+              effort="${pos[2]}"
+              if [ ${#pos[@]} -ge 3 ]; then model="$(normalize_grok_model "${pos[3]}")"; fi
+              ;;
+            *)
+              model="$(normalize_grok_model "${pos[2]}")"
+              if [ ${#pos[@]} -ge 3 ]; then effort="${pos[3]}"; fi
+              ;;
+          esac
+        fi
+        ;;
+    esac
+  fi
+  if [ -z "$repo" ]; then
+    repo="$(resolve_default_repo agy-coord)"
+  fi
+
+  local session_name="grok-coord-${repo//[^a-zA-Z0-9_-]/-}"
+  local extra_escaped=""
+  if [ ${#extra_args[@]} -gt 0 ]; then extra_escaped="${(j: :)${(q)extra_args}}"; fi
+  local resume_flags=""
+  if [ "$resume_mode" = "last" ]; then
+    resume_flags="-c"
+  elif [ "$resume_mode" = "id" ]; then
+    resume_flags="-r ${(q)resume_id}"
+  fi
+  local grok_cmd="unset GAUNTLET_GUARD GAUNTLET_STOP_HOOK; export ORG_GRADLE_PROJECT_publicRepositories=true; exec grok --trust --no-auto-update -m '${model}' --effort '${effort}' ${resume_flags} ${extra_escaped}"
+
+  echo "==> Подключение к Grok-сессии координатора '${session_name}' (репозиторий: ${repo}, модель: ${model}, effort: ${effort})"
+  echo "    Подсказка: скопировать стартовый промпт на Mac можно командой: agy-vm prompt --grok ${repo}"
+  vm_tty_user agy-coord "
+    set -euo pipefail
+    BASE=\"\$HOME/projects/${repo}\"; COORD_DIR=\"\$BASE/coordinator\"; PLAN_DIR=\"\$BASE/plan\"
+    if [ ! -d \"\$COORD_DIR\" ]; then
+      echo \"Ошибка: \$COORD_DIR не найден. Сначала выполните: agy-vm init <owner/${repo}>\" >&2; exit 1
+    fi
+    mkdir -p \"\$PLAN_DIR/precheck\"
+    /usr/local/bin/agy-trust '${repo}' >/dev/null
+    if tmux has-session -t '${session_name}' 2>/dev/null; then
+      exec tmux attach-session -t '${session_name}'
+    else
+      cd \"\$COORD_DIR\"
+      exec tmux new-session -s '${session_name}' -c \"\$COORD_DIR\" \"${grok_cmd}\"
+    fi
+  "
+}
+
 cmd_step() {
   if [ "${1:-}" = "--claude" ]; then
     shift; cmd_claude_exec "$@"; return
   elif [ "${1:-}" = "--codex" ]; then
     shift; cmd_codex_exec "$@"; return
+  elif [ "${1:-}" = "--grok" ]; then
+    shift; cmd_grok_exec "$@"; return
   elif [ "${1:-}" = "--engine" ] && [ "${2:-}" = "claude" ]; then
     shift 2; cmd_claude_exec "$@"; return
   elif [ "${1:-}" = "--engine" ] && [ "${2:-}" = "codex" ]; then
     shift 2; cmd_codex_exec "$@"; return
+  elif [ "${1:-}" = "--engine" ] && [ "${2:-}" = "grok" ]; then
+    shift 2; cmd_grok_exec "$@"; return
   fi
   ensure_vm_running
   local extra_args=()
@@ -1159,6 +1328,112 @@ cmd_codex_exec() {
   "
 }
 
+cmd_grok_exec() {
+  ensure_vm_running
+  local resume_mode="" resume_id=""
+  local extra_args=() pos=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --) shift; extra_args+=("$@"); break ;;
+      -c|--continue) resume_mode="last"; shift ;;
+      -r|--resume)
+        if [ $# -lt 2 ]; then echo "Ошибка: флаг $1 требует <session_id>." >&2; exit 1; fi
+        resume_mode="id"; resume_id="$2"; shift 2 ;;
+      -*) extra_args+=("$1"); shift ;;
+      *)  pos+=("$1"); shift ;;
+    esac
+  done
+
+  if [ ${#pos[@]} -lt 1 ]; then
+    echo "Использование:" >&2
+    echo "  agy-vm grok-exec [repo] <step> <branch> [effort] [model] [-c | -r <id>]" >&2
+    echo "  agy-vm grok-exec [repo] <step> [-c | -r <id>]   # возврат в уже созданный шаг" >&2
+    exit 1
+  fi
+
+  if [ ${#extra_args[@]} -gt 0 ]; then
+    reject_cli_prompt_args "grok-exec" "${extra_args[@]}"
+  fi
+
+  local repo="$DEFAULT_REPO" step_id="" branch="" effort="high" model="grok-4.7"
+  local first="${pos[1]##*/}" first_is_repo="false"
+  if [ ${#pos[@]} -ge 2 ] && vm_exec_user agy-exec "test -d \"\$HOME/projects/${first}/main\""; then
+    if [ ${#pos[@]} -ge 3 ] || [[ "${pos[2]}" != */* ]] || vm_exec_user agy-exec "test -d \"\$HOME/projects/${first}/step-${pos[2]}\""; then
+      first_is_repo="true"
+    fi
+  fi
+
+  local rest=()
+  if [ "$first_is_repo" = "true" ]; then
+    repo="$first"; step_id="${pos[2]}"; rest=("${pos[@]:2}")
+  else
+    repo="$(resolve_default_repo agy-exec)"
+    step_id="${pos[1]}"; rest=("${pos[@]:1}")
+  fi
+
+  if [ ${#rest[@]} -ge 1 ]; then
+    case "${rest[1]}" in
+      low|medium|high|xhigh|max)
+        if [ ${#rest[@]} -gt 2 ]; then
+          echo "Ошибка (grok-exec): лишние позиционные аргументы (промпт не передаётся аргументом CLI — окно исполнителя всегда открывается пустым)." >&2
+          exit 1
+        fi
+        effort="${rest[1]}"
+        if [ ${#rest[@]} -ge 2 ]; then model="$(normalize_grok_model "${rest[2]}")"; fi
+        ;;
+      *)
+        if [ ${#rest[@]} -gt 3 ]; then
+          echo "Ошибка (grok-exec): лишние позиционные аргументы (промпт не передаётся аргументом CLI — окно исполнителя всегда открывается пустым)." >&2
+          exit 1
+        fi
+        branch="${rest[1]}"
+        if [ ${#rest[@]} -ge 2 ]; then effort="${rest[2]}"; fi
+        if [ ${#rest[@]} -ge 3 ]; then model="$(normalize_grok_model "${rest[3]}")"; fi
+        ;;
+    esac
+  fi
+
+  local session_name="grok-step-${repo//[^a-zA-Z0-9_-]/-}-${step_id//[^a-zA-Z0-9_-]/-}"
+  local extra_escaped=""
+  if [ ${#extra_args[@]} -gt 0 ]; then extra_escaped="${(j: :)${(q)extra_args}}"; fi
+  local resume_flags=""
+  if [ "$resume_mode" = "last" ]; then
+    resume_flags="-c"
+  elif [ "$resume_mode" = "id" ]; then
+    resume_flags="-r ${(q)resume_id}"
+  fi
+  local grok_cmd="unset GAUNTLET_GUARD GAUNTLET_STOP_HOOK; export ORG_GRADLE_PROJECT_publicRepositories=true; exec grok --trust --no-auto-update -m '${model}' --effort '${effort}' ${resume_flags} ${extra_escaped}"
+
+  echo "==> Подготовка Grok-сессии исполнителя '${session_name}' (репозиторий: ${repo}, шаг: step-${step_id}, модель: ${model}, effort: ${effort})"
+  vm_tty_user agy-exec "
+    set -euo pipefail
+    BASE=\"\$HOME/projects/${repo}\"; MAIN_DIR=\"\$BASE/main\"; STEP_DIR=\"\$BASE/step-${step_id}\"
+    if [ ! -d \"\$MAIN_DIR/.git\" ]; then
+      echo \"Ошибка: базовый клон \$MAIN_DIR не найден. Сначала выполните: agy-vm init <owner/${repo}>\" >&2; exit 1
+    fi
+    if tmux has-session -t '${session_name}' 2>/dev/null; then
+      exec tmux attach-session -t '${session_name}'
+    fi
+    if [ ! -d \"\$STEP_DIR\" ]; then
+      if [ -z '${branch}' ]; then
+        echo \"Ошибка: worktree \$STEP_DIR ещё не создан — укажите ветку: agy-vm grok-exec ${repo} ${step_id} <branch>\" >&2; exit 1
+      fi
+      git -C \"\$MAIN_DIR\" fetch --prune origin
+      DEFAULT_BRANCH=\"\$(git -C \"\$MAIN_DIR\" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||' || echo main)\"
+      if git -C \"\$MAIN_DIR\" show-ref --verify --quiet \"refs/heads/${branch}\"; then
+        git -C \"\$MAIN_DIR\" worktree add \"\$STEP_DIR\" '${branch}'
+      elif git -C \"\$MAIN_DIR\" show-ref --verify --quiet \"refs/remotes/origin/${branch}\"; then
+        git -C \"\$MAIN_DIR\" worktree add -b '${branch}' \"\$STEP_DIR\" \"origin/${branch}\"
+      else
+        git -C \"\$MAIN_DIR\" worktree add -b '${branch}' \"\$STEP_DIR\" \"origin/\$DEFAULT_BRANCH\"
+      fi
+    fi
+    /usr/local/bin/agy-trust '${repo}'
+    cd \"\$STEP_DIR\"
+    exec tmux new-session -s '${session_name}' -c \"\$STEP_DIR\" \"${grok_cmd}\"
+  "
+}
+
 cmd_shell() {
   ensure_vm_running
   local role="${1:-coord}"
@@ -1315,16 +1590,18 @@ usage() {
   agy-vm auth grok [coord|exec|both] [--key|--device-auth]      Авторизация Grok Build (grok login в ~/.grok или --key в keyring)
   agy-vm auth codex [coord|exec|both] [--key]                   Авторизация OpenAI Codex CLI (--device-auth или --key через stdin)
   agy-vm init <owner/repo>                                      Клонировать проект в agy-coord и agy-exec (например, my-org/my-project)
-  agy-vm prompt [--agy|--claude|--codex] [repo]                 Скопировать стартовый промпт координатора в буфер Mac (на лету из клона)
-  agy-vm coord [--claude|--codex] [repo] [model] [effort]       Войти в tmux-сессию координатора (по умолч. agy: carbon, high)
-  agy-vm step [--claude|--codex] [repo] <id> <branch> [effort]  Создать/открыть worktree шага (по умолч. agy: neon, high)
+  agy-vm prompt [--agy|--claude|--codex|--grok] [repo]          Скопировать стартовый промпт координатора в буфер Mac (на лету из клона)
+  agy-vm coord [--claude|--codex|--grok] [repo] [model] [eff]   Войти в tmux-сессию координатора (по умолч. agy: carbon, high)
+  agy-vm step [--claude|--codex|--grok] [repo] <id> <branch>    Создать/открыть worktree шага (по умолч. agy: neon, high)
   agy-vm claude-coord [repo] [model] [effort] [-c | -r <id>]    Войти в tmux-сессию координатора на Claude Code (opus, high)
   agy-vm claude-exec [repo] <id> [branch] [effort] [model]      Создать/открыть worktree шага на Claude Code (opus, high)
   agy-vm codex-coord [repo] [model] [effort] [-c | -r <id>]     Войти в tmux-сессию координатора на Codex (gpt-6.2-astra, high)
   agy-vm codex-exec [repo] <step> [branch] [effort] [model]     Создать/открыть worktree шага на Codex (gpt-6.2-sol, high)
+  agy-vm grok-coord [repo] [model] [effort] [-c | -r <id>]      Войти в tmux-сессию координатора на Grok Build (grok-4.7, xhigh)
+  agy-vm grok-exec [repo] <step> [branch] [effort] [model]      Создать/открыть worktree шага на Grok Build (grok-4.7, high)
   agy-vm review --<fable|opus|astra|grok> [owner/]repo <PR>     Независимое read-only ревью PR в изолированном worktree (-c продолжить)
-  agy-vm review --copy <fable|opus|astra|all> [PR]              Скопировать Markdown-отчёт ревью в буфер Mac (--list / --clean)
-  agy-vm trust [repo]                                           Обновить trustedWorkspaces (agy) и точечное доверие ~/.codex/config.toml
+  agy-vm review --copy <fable|opus|astra|grok|all> [PR]         Скопировать Markdown-отчёт ревью в буфер Mac (--list / --clean)
+  agy-vm trust [repo]                                           Обновить доверие путей (agy, Claude, Codex и Grok)
   agy-vm shell [coord|exec|admin]                               Открыть интерактивный bash внутри VM
 EOF
 }
@@ -1347,6 +1624,8 @@ case "$SUBCMD" in
   claude-exec|claude-step)   cmd_claude_exec "$@" ;;
   codex-coord)               cmd_codex_coord "$@" ;;
   codex-exec|codex-step)     cmd_codex_exec "$@" ;;
+  grok-coord)                cmd_grok_coord "$@" ;;
+  grok-exec|grok-step)       cmd_grok_exec "$@" ;;
   shell)                     cmd_shell "$@" ;;
   auth)                      cmd_auth "$@" ;;
   help|-h|--help)            usage ;;

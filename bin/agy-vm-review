@@ -13,8 +13,8 @@ USAGE = "\n".join([
     "  agy-vm review --fable [owner/]repo <PR> [effort] [model] [-c]   # Claude Fable 5.2 (по умолч. fable, high)",
     "  agy-vm review --opus  [owner/]repo <PR> [effort] [model] [-c]   # Claude Opus 5.5  (по умолч. opus, high)",
     "  agy-vm review --astra [owner/]repo <PR> [effort] [model] [-c]   # Codex CLI        (по умолч. gpt-6.2-astra, xhigh)",
-    "  agy-vm review --grok  [owner/]repo <PR> [effort] [model]        # Grok CLI         (по умолч. grok-4.7, xhigh)",
-    "  agy-vm review --copy  <fable|opus|astra|all> [PR]               # скопировать Markdown-отчёт ревью в буфер Mac",
+    "  agy-vm review --grok  [owner/]repo <PR> [effort] [model] [-c]   # Grok CLI         (по умолч. grok-4.7, xhigh)",
+    "  agy-vm review --copy  <fable|opus|astra|grok|all> [PR]          # скопировать Markdown-отчёт ревью в буфер Mac",
     "  agy-vm review --list                                            # список подготовленных копий ревью в VM",
     "  agy-vm review --clean                                           # удалить временные копии ревью и git worktree",
     "",
@@ -27,7 +27,7 @@ USAGE = "\n".join([
 ])
 
 GUEST_SCRIPT = r'''
-import glob, json, os, re, shlex, shutil, subprocess, sys
+import glob, json, os, re, shlex, shutil, subprocess, sys, urllib.parse
 
 mode = sys.argv[1]
 args = sys.argv[2:]
@@ -151,6 +151,67 @@ if mode == "copy":
             except ValueError: pass
         return ""
 
+    def cwd_grok(session_dir):
+        group_dir = os.path.dirname(session_dir)
+        cwd_file = os.path.join(group_dir, ".cwd")
+        if os.path.isfile(cwd_file):
+            try:
+                with open(cwd_file, encoding="utf-8", errors="replace") as f:
+                    val = f.read().strip()
+                    if val: return val
+            except OSError: pass
+        return urllib.parse.unquote(os.path.basename(group_dir))
+
+    def grok_last(session_dir):
+        final = None
+        ch_path = os.path.join(session_dir, "chat_history.jsonl")
+        if os.path.isfile(ch_path):
+            with open(ch_path, encoding="utf-8", errors="replace") as f:
+                for raw in f:
+                    try: rec = json.loads(raw)
+                    except ValueError: continue
+                    if not isinstance(rec, dict) or rec.get("type") != "assistant": continue
+                    cnt = rec.get("content")
+                    if isinstance(cnt, str) and cnt.strip():
+                        final = cnt
+                    elif isinstance(cnt, list):
+                        pts = [c.get("text", "") for c in cnt if isinstance(c, dict) and c.get("type") in ("text", "output_text") and isinstance(c.get("text"), str) and c["text"].strip()]
+                        if pts: final = "\n".join(pts)
+        if final and final.strip():
+            return final
+        up_path = os.path.join(session_dir, "updates.jsonl")
+        if os.path.isfile(up_path):
+            cur_pid, chunks, last_turn = None, [], None
+            with open(up_path, encoding="utf-8", errors="replace") as f:
+                for raw in f:
+                    try: rec = json.loads(raw)
+                    except ValueError: continue
+                    if not isinstance(rec, dict): continue
+                    params = rec.get("params") if isinstance(rec.get("params"), dict) else {}
+                    upd = params.get("update") if isinstance(params.get("update"), dict) else {}
+                    kind = upd.get("sessionUpdate")
+                    if kind == "user_message_chunk":
+                        if chunks:
+                            joined = "".join(chunks).strip()
+                            if joined: last_turn = joined
+                        cur_pid, chunks = None, []
+                    elif kind == "agent_message_chunk":
+                        meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+                        pid = meta.get("promptId")
+                        if pid and cur_pid and pid != cur_pid:
+                            joined = "".join(chunks).strip()
+                            if joined: last_turn = joined
+                            chunks = []
+                        if pid: cur_pid = pid
+                        cnt = upd.get("content")
+                        if isinstance(cnt, dict) and isinstance(cnt.get("text"), str):
+                            chunks.append(cnt["text"])
+            if chunks:
+                joined = "".join(chunks).strip()
+                if joined: last_turn = joined
+            return last_turn
+        return None
+
     sections = []
     fb = target != "all"
     c_files = None
@@ -173,8 +234,26 @@ if mode == "copy":
             sys.stderr.write(f"[astra] источник: {src}\n")
         elif target == "astra":
             fail("не найден непустой ответ Astra (Codex) в ~/.codex/sessions.")
+    if target in ("grok", "all"):
+        gh = os.environ.get("GROK_HOME") or os.path.join(home, ".grok")
+        def grok_mtime(d):
+            for fn in ("chat_history.jsonl", "updates.jsonl", "summary.json"):
+                fp = os.path.join(d, fn)
+                if os.path.isfile(fp): return os.path.getmtime(fp)
+            return os.path.getmtime(d)
+        g_dirs = [
+            d for d in glob.glob(os.path.join(gh, "sessions", "*", "*"))
+            if os.path.isdir(d) and (os.path.isfile(os.path.join(d, "chat_history.jsonl")) or os.path.isfile(os.path.join(d, "updates.jsonl")))
+        ]
+        g_dirs.sort(key=grok_mtime, reverse=True)
+        txt, src = scan(g_dirs, "/reviews/grok-", grok_last, cwd_grok, fb)
+        if txt:
+            sections.append(f"# Внешнее ревью — Grok (Grok 4.7)\n\n{txt}" if target == "all" else txt)
+            sys.stderr.write(f"[grok] источник: {src}\n")
+        elif target == "grok":
+            fail("не найден непустой ответ Grok в ~/.grok/sessions.")
     if not sections:
-        fail("не найдены ответы ревью (fable / opus / astra).")
+        fail("не найдены ответы ревью (fable / opus / astra / grok).")
     sys.stdout.write("\n\n---\n\n".join(sections) + "\n")
     raise SystemExit(0)
 engine, resume, default_repo = args[0], args[1], args[2]
@@ -302,7 +381,8 @@ elif engine == "astra":
     cfg_eff = 'model_reasoning_effort="' + effort + '"'
     cmd = f"exec codex --no-daemon --sandbox read-only --ask-for-approval on-request -m {q(model)} -c {q(cfg_eff)} -c agents.enabled=false{tail}"
 else:
-    cmd = f"exec grok --sandbox read-only --no-subagents --no-auto-update -m {q(model)} --effort {q(effort)}"
+    cont = " -c" if resume == "1" else ""
+    cmd = f"exec grok --sandbox read-only --no-subagents --no-auto-update -m {q(model)} --effort {q(effort)}{cont}"
 
 launch_sh = os.path.join(review_root, "launch.sh")
 with open(launch_sh, "w", encoding="utf-8") as f:
@@ -381,9 +461,9 @@ def main():
     if mode == "copy":
         target = engine or (pos.pop(0) if pos else "")
         pr_f = pos[0].lstrip("#") if pos else ""
-        alias = {"fable": "fable", "opus": "opus", "claude": "opus", "astra": "astra", "codex": "astra", "both": "all", "all": "all"}.get(target)
+        alias = {"fable": "fable", "opus": "opus", "claude": "opus", "astra": "astra", "codex": "astra", "grok": "grok", "both": "all", "all": "all"}.get(target)
         if not alias:
-            sys.stderr.write("Укажите источник для --copy: fable, opus, astra или all (например: agy-vm review --copy all 18)\n")
+            sys.stderr.write("Укажите источник для --copy: fable, opus, astra, grok или all (например: agy-vm review --copy all 18)\n")
             raise SystemExit(1)
         r = run_guest("copy", alias, pr_f, capture=True)
         if r.stderr:

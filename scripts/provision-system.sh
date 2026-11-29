@@ -158,11 +158,12 @@ chmod 0755 /usr/local/bin/agy-unlock-keyring
 
 cat <<'TRUST_EOF' > /usr/local/bin/agy-trust
 #!/usr/bin/env python3
-"""Register project directories and worktrees in agy, Claude, and targeted Codex configs."""
+"""Register project directories and worktrees in agy, Claude, Codex, and Grok configs."""
 import json
 import os
 import re
 import sys
+import time
 import tomllib
 
 home = os.path.expanduser("~")
@@ -173,6 +174,8 @@ settings_path = os.path.join(home, ".gemini", "antigravity-cli", "settings.json"
 claude_path = os.path.join(home, ".claude", "settings.json")
 codex_dir = os.path.join(home, ".codex")
 codex_path = os.path.join(codex_dir, "config.toml")
+grok_dir = os.path.join(home, ".grok")
+grok_trust_path = os.path.join(grok_dir, "trusted_folders.toml")
 
 if not os.path.exists(settings_path):
     sys.exit(f"Missing {settings_path}; run generate-settings.py first.")
@@ -221,6 +224,13 @@ if os.path.isdir(projects_dir):
                 targets.append(sub_real)
                 if user == "agy-exec" and sub.startswith("step-"):
                     codex_targets.append(sub_real)
+                elif user == "agy-exec" and sub == "steps":
+                    for nested in sorted(os.listdir(sub_path)):
+                        nested_path = os.path.join(sub_path, nested)
+                        if not nested.startswith(".") and os.path.isdir(nested_path):
+                            nested_real = os.path.realpath(nested_path)
+                            targets.append(nested_real)
+                            codex_targets.append(nested_real)
 
 added_trust = 0
 for t in targets:
@@ -360,9 +370,61 @@ with open(codex_tmp, "w", encoding="utf-8") as f:
 os.chmod(codex_tmp, 0o600)
 os.replace(codex_tmp, codex_path)
 
+# Update targeted trust entries in ~/.grok/trusted_folders.toml (same exact working dirs as Codex)
+os.makedirs(grok_dir, mode=0o700, exist_ok=True)
+os.chmod(grok_dir, 0o700)
+existing_grok = {}
+if os.path.exists(grok_trust_path):
+    try:
+        with open(grok_trust_path, "rb") as f:
+            parsed_grok = tomllib.load(f)
+        if isinstance(parsed_grok.get("folders"), dict):
+            existing_grok = parsed_grok["folders"]
+    except Exception:
+        existing_grok = {}
+
+now_ts = int(time.time())
+merged_grok = {}
+for raw_path, entry in existing_grok.items():
+    norm_path = os.path.realpath(raw_path) if os.path.exists(raw_path) else raw_path
+    if norm_path == projects_real or norm_path in all_repo_parents:
+        continue
+    if norm_path.startswith(projects_real + os.sep) and not os.path.exists(raw_path):
+        continue
+    if isinstance(entry, dict):
+        merged_grok[norm_path] = dict(entry)
+
+added_grok = 0
+for gt in codex_targets:
+    if gt not in merged_grok:
+        merged_grok[gt] = {"trusted": True, "decided_at": now_ts}
+        added_grok += 1
+    else:
+        merged_grok[gt]["trusted"] = True
+        merged_grok[gt].setdefault("decided_at", now_ts)
+
+grok_blocks = []
+for gpath in sorted(merged_grok.keys()):
+    entry = merged_grok[gpath]
+    esc = gpath.replace("\\", "\\\\").replace('"', '\\"')
+    trusted_val = "true" if entry.get("trusted", True) else "false"
+    decided_at = int(entry.get("decided_at", now_ts))
+    grok_blocks.append(f'[folders."{esc}"]\ntrusted = {trusted_val}\ndecided_at = {decided_at}\n')
+
+new_grok = "\n".join(grok_blocks)
+if new_grok:
+    tomllib.loads(new_grok)
+grok_tmp = f"{grok_trust_path}.tmp"
+with open(grok_tmp, "w", encoding="utf-8") as f:
+    f.write(new_grok)
+os.chmod(grok_tmp, 0o600)
+os.replace(grok_tmp, grok_trust_path)
+grok_total = len(merged_grok)
+
 print(
     f"[{user}] trustedWorkspaces: +{added_trust} (total={len(trusted)}), "
-    f"plan allow: +{added_allow}, codex projects: +{added_codex} (total={codex_total})"
+    f"plan allow: +{added_allow}, codex projects: +{added_codex} (total={codex_total}), "
+    f"grok folders: +{added_grok} (total={grok_total})"
 )
 TRUST_EOF
 chmod 0755 /usr/local/bin/agy-trust

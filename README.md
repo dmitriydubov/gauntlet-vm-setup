@@ -13,7 +13,7 @@
   * **`agy-coord` (координатор серий):**
     * `/home/agy-coord/projects/<repo>/coordinator` — клон основной ветки
     * `/home/agy-coord/projects/<repo>/plan/plan.md` — план серии (вне git)
-    * `/home/agy-coord/projects/<repo>/plan/coordinator-prompt{,-claude,-codex}.ready.md` — готовые стартовые промпты координатора (общий `plan.md`, генерируются на лету через `agy-vm prompt`)
+    * `/home/agy-coord/projects/<repo>/plan/coordinator-prompt{,-claude,-codex,-grok}.ready.md` — готовые стартовые промпты координатора (общий `plan.md`, генерируются на лету через `agy-vm prompt`)
     * `/home/agy-coord/projects/<repo>/plan/precheck/` — задания и `.ndjson`-отчёты карточек `precheck-*`
     * `/home/agy-coord/projects/<repo>/pc-*` и `verify` — временные `git worktree` карточек и проверки после мержа
   * **`agy-exec` (исполнитель шагов):**
@@ -56,6 +56,7 @@ agy-vm init <owner>/quorum-code          # проект на JDK 25 / Gradle 9.8
 agy-vm prompt rvl-online            # для Antigravity (или: agy-vm prompt medius / medsi-integration / quorum-code)
 agy-vm prompt --claude <repo>       # стартовый промпт координатора для Claude Code CLI (общий plan.md)
 agy-vm prompt --codex <repo>        # стартовый промпт координатора для Codex CLI (общий plan.md)
+agy-vm prompt --grok <repo>         # стартовый промпт координатора для Grok Build (общий plan.md)
 
 # 2. Открыть или вернуться в tmux-сессию координатора (по умолчанию Gemini 4 Carbon, High):
 agy-vm coord rvl-online             # Gemini 4 Carbon, High
@@ -100,26 +101,29 @@ agy-vm review --grok  [owner/]repo <PR> [effort] [model]   # Grok CLI         (�
 # Продолжить существующую сессию ревью (без повторного fetch/сброса контекста):
 agy-vm review --fable [owner/]repo <PR> -c
 agy-vm review --astra [owner/]repo <PR> -c
+agy-vm review --grok  [owner/]repo <PR> -c
 
 # Скопировать полный Markdown-отчёт ревью (с таблицами без переносов TUI) в буфер обмена Mac:
-agy-vm review --copy <fable|opus|astra|all> [PR]
+agy-vm review --copy <fable|opus|astra|grok|all> [PR]
 
 # Просмотр и очистка временных копий ревью в VM:
 agy-vm review --list       # список каталогов в ~/reviews, SHA и чистота дерева
 agy-vm review --clean      # удалить ~/reviews и выполнить git worktree prune
 ```
 
-### Обслуживание рабочих копий, резервные Claude Code, Codex CLI, Grok и shell
+### Обслуживание рабочих копий, резервные Claude Code, Codex CLI, Grok Build и shell
 ```zsh
 agy-vm auth claude [coord|exec|both] [--console]  # авторизация резервного Claude Code CLI
-agy-vm auth grok [coord|exec|both] [--key]        # авторизация Grok Build (grok login в ~/.grok или --key в keyring)
+agy-vm auth grok [coord|exec|both] [--key]        # авторизация Grok Build (по умолч. both; grok login в ~/.grok или --key в keyring)
 agy-vm auth codex [coord|exec|both] [--key]       # авторизация OpenAI Codex CLI (--device-auth или --key через stdin)
 agy-vm claude-coord [repo] [model] [effort]       # сессия координатора на Claude Code (по умолч. opus, high)
 agy-vm claude-exec [repo] <id> [branch] [effort]  # сессия исполнителя в step-<id> на Claude Code (по умолч. opus, high)
 agy-vm codex-coord [repo] [model] [effort] [-c|-r <id>]          # координатор на Codex (gpt-6.2-astra, high; или agy-vm coord --codex ...)
 agy-vm codex-exec [repo] <step> [branch] [effort] [model] [-c|-r <id>] # исполнитель на Codex (gpt-6.2-sol, high; или agy-vm step --codex ...)
+agy-vm grok-coord [repo] [model] [effort] [-c|-r <id>]           # координатор на Grok Build (grok-4.7, xhigh; или agy-vm coord --grok ...)
+agy-vm grok-exec [repo] <step> [branch] [effort] [model] [-c|-r <id>]  # исполнитель на Grok Build (grok-4.7, high; или agy-vm step --grok ...)
 agy-vm review --<fable|opus|astra|grok> [owner/]repo <PR>        # независимое read-only ревью PR в изолированном worktree (--copy/--list/--clean)
-agy-vm trust [repo]                               # обновить trustedWorkspaces (agy) и точечное доверие в ~/.codex/config.toml
+agy-vm trust [repo]                               # обновить доверие путей (agy, Claude, Codex и Grok trusted_folders.toml)
 agy-vm shell coord                                # интерактивный bash под agy-coord
 agy-vm shell exec                                 # интерактивный bash под agy-exec
 agy-vm shell admin                                # сервисный пользователь Lima (с sudo для apt / системных работ)

@@ -173,6 +173,7 @@ agy-vm trust [repo]                                         # обновить t
 agy-vm prompt [repo]                                        # для Antigravity (по умолчанию единственный проект или AGY_DEFAULT_REPO)
 agy-vm prompt --claude [repo]                               # для Claude Code CLI (на тот же общий plan.md)
 agy-vm prompt --codex [repo]                                # для OpenAI Codex CLI (на тот же общий plan.md)
+agy-vm prompt --grok [repo]                                 # для Grok Build CLI (на тот же общий plan.md)
 
 # --- Координатор серии (открывается пустым окном; стартовый промпт вставляется вручную) ---
 agy-vm coord [repo]                                         # Gemini 4 Carbon (High)
@@ -180,6 +181,7 @@ agy-vm coord [repo] neon xhigh                              # Gemini 4 Neon (XHi
 agy-vm coord [repo] -c                                      # продолжить последнюю беседу координатора (-r <ID> по ID)
 agy-vm claude-coord [repo] [model] [effort] [-c|-r <ID>]    # Координатор в Claude Code CLI
 agy-vm codex-coord [repo] [model] [effort] [-c|-r <ID>]     # Координатор в OpenAI Codex CLI
+agy-vm grok-coord [repo] [model] [effort] [-c|-r <ID>]      # Координатор в Grok Build (grok-4.7, xhigh)
 
 # --- Исполнитель шага (всегда открывается пустым окном; промпт шага пересылается вручную) ---
 agy-vm step [repo] <step> <branch> [effort] [model]         # пустая сессия в Antigravity (по умолч. Neon High)
@@ -188,13 +190,15 @@ agy-vm claude-exec [repo] <step> <branch> [effort] [model]  # пустая се�
 agy-vm claude-exec [repo] <step> -c                         # вернуться в worktree шага в Claude Code
 agy-vm codex-exec [repo] <step> <branch> [effort] [model]   # пустая сессия в Codex CLI (по умолч. gpt-6.2-sol High)
 agy-vm codex-exec [repo] <step> -c                          # вернуться в worktree шага в Codex
+agy-vm grok-exec [repo] <step> <branch> [effort] [model]    # пустая сессия в Grok Build (по умолч. grok-4.7 High)
+agy-vm grok-exec [repo] <step> -c                           # вернуться в worktree шага в Grok Build
 
 # --- Независимое внешнее ревью PR (изолированные head + merge-base в ~/reviews, read-only) ---
 agy-vm review --fable [owner/]repo <PR> [effort] [model] [-c] # Claude Fable 5.2 (--model fable, effort=high)
 agy-vm review --opus  [owner/]repo <PR> [effort] [model] [-c] # Claude Opus 5.5  (--model opus, effort=high)
 agy-vm review --astra [owner/]repo <PR> [effort] [model] [-c] # Codex gpt-6.2-astra (effort=xhigh, --sandbox read-only)
-agy-vm review --grok  [owner/]repo <PR> [effort] [model]      # Grok 4.7 XHigh (--sandbox read-only)
-agy-vm review --copy  <fable|opus|astra|all> [PR]             # вытащить чистый Markdown отчёта из JSONL в pbcopy
+agy-vm review --grok  [owner/]repo <PR> [effort] [model] [-c] # Grok 4.7 XHigh (--sandbox read-only)
+agy-vm review --copy  <fable|opus|astra|grok|all> [PR]        # вытащить чистый Markdown отчёта из JSONL в pbcopy
 agy-vm review --list                                          # проверить активные копии ревью и чистоту git-дерева
 agy-vm review --clean                                         # удалить временные копии ~/reviews и worktree
 
