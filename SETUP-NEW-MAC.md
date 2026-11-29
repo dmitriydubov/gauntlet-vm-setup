@@ -32,7 +32,7 @@ source ~/.zshrc
 ## 1. Клонирование репозитория `vm-setup`
 
 ```zsh
-git clone <URL-вашего-репозитория-vm-setup> ~/vm-setup
+git clone https://github.com/dmitriydubov/gauntlet-vm-setup.git ~/vm-setup
 cd ~/vm-setup
 ```
 
