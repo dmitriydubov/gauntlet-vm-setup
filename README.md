@@ -32,6 +32,7 @@ agy-vm stop           # остановить agy-gauntlet
 agy-vm status         # статус VM, памяти, Docker, авторизации gh/agy/claude/grok/codex и активных tmux-сессий
 agy-vm stats          # снимок CPU/RAM (Mac + VM), PSI, free -h, топ-15 процессов по RSS и docker stats
 agy-vm top            # мониторинг CPU / RAM / дисков / процессов внутри VM в реальном времени (btop)
+agy-vm pull [repo|all] # подтянуть origin (fetch --prune + pull --ff-only) в coordinator и main (по умолч. rvl-online)
 ```
 
 ### Мультипроектная инициализация (Gauntlet, Java 21 / 25, Node / TS / Playwright)
@@ -89,7 +90,7 @@ agy-vm step <repo> <id> -r <CONVERSATION_ID>
 ```
 
 ### Независимое внешнее ревью PR из VM (`agy-vm review`)
-Подкоманда `agy-vm review` (реализована в [bin/agy-vm-review](bin/agy-vm-review)) выкачивает голову PR и `merge-base` в изолированные read-only `git worktree` внутри `/home/agy-exec/reviews/<engine>-<repo>-pr<N>/{head,base}`, копирует готовый промпт ревью в буфер обмена Mac и открывает чистую read-only сессию (работает для любого `[owner/]repo` даже без предварительного `agy-vm init`):
+Подкоманда `agy-vm review` (реализована в [bin/agy-vm-review](bin/agy-vm-review)) выкачивает голову PR и `merge-base` в изолированные read-only `git worktree` внутри `/home/agy-exec/reviews/<engine>-<repo>-pr<N>/{head,base}`, копирует готовый промпт ревью в буфер обмена Mac и открывает чистую read-only сессию (работает для любого `[owner/]repo` даже без предварительного `agy-vm init`). Если в доверенной базе `../base` есть `gauntlet/hooks/stop_gate.py`, промпт автоматически включает механические проверки Gauntlet `4.12.0` (`--diff-digest`, `prose_check.py`, `report_check.py`) строго из `../base`, не запуская скрипты проверяемой ветки:
 
 ```zsh
 # Запустить независимое ревью PR (в открывшемся окне: Cmd+V -> Enter):

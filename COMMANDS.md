@@ -164,10 +164,11 @@ agy-vm status                                               # статус VM, R
 agy-vm stats                                                # снимок CPU/RAM (Mac + VM), PSI, free -h, топ-15 RSS и docker stats
 agy-vm top                                                  # мониторинг VM в реальном времени (btop)
 
-# --- Подключение репозитория и доверие путей ---
+# --- Подключение репозитория, обновление и доверие путей ---
 agy-vm init <owner>/project-a                               # клон в оба контура + host.properties + прогрев Gradle
 agy-vm init <owner>/project-b                               # подключение любого следующего проекта (сначала дать доступ PAT)
-agy-vm trust [repo]                                         # обновить trustedWorkspaces (agy) и точечное доверие ~/.codex
+agy-vm pull [repo|all]                                      # fetch --prune + pull --ff-only в coordinator и main (или all)
+agy-vm trust [repo]                                         # обновить доверие путей (agy, Claude, Codex и Grok)
 
 # --- Генерация стартового промпта Координатора в буфер Mac (Cmd+V) ---
 agy-vm prompt [repo]                                        # для Antigravity (по умолчанию единственный проект или AGY_DEFAULT_REPO)

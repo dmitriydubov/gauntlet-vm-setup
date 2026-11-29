@@ -274,6 +274,59 @@ cmd_top() {
   exec limactl shell --tty --workdir / "$VM_NAME" bash -lc 'command -v btop >/dev/null 2>&1 || sudo apt-get install -y -qq btop; exec btop'
 }
 
+cmd_pull() {
+  ensure_vm_running
+  local target="${1:-${DEFAULT_REPO:-rvl-online}}"
+  local repos=()
+  if [ "$target" = "all" ]; then
+    local line
+    while IFS= read -r line; do
+      [ -n "$line" ] && repos+=("$line")
+    done < <(vm_exec_user agy-coord 'find "$HOME/projects" -mindepth 1 -maxdepth 1 -type d ! -name ".*" -printf "%f\n" 2>/dev/null | sort')
+    if [ ${#repos[@]} -eq 0 ]; then
+      echo "В /home/agy-coord/projects нет подключённых репозиториев." >&2
+      exit 1
+    fi
+  else
+    repos+=("${target##*/}")
+  fi
+
+  local r c_res e_res
+  for r in "${repos[@]}"; do
+    c_res="$(limactl shell --workdir / "$VM_NAME" sudo -u agy-coord -H bash -s "$r" <<'EOF'
+set -euo pipefail
+d="$HOME/projects/$1/coordinator"
+if [ ! -d "$d/.git" ]; then echo "missing"; exit 0; fi
+old="$(git -C "$d" rev-parse --short HEAD)"
+branch="$(git -C "$d" symbolic-ref --short HEAD 2>/dev/null || echo detached)"
+git -C "$d" fetch --prune origin --quiet
+if ! err="$(git -C "$d" pull --ff-only --quiet 2>&1)"; then
+  echo "SKIP ($branch: $(echo "$err" | head -n 1))"
+  exit 0
+fi
+new="$(git -C "$d" rev-parse --short HEAD)"
+if [ "$old" = "$new" ]; then echo "up to date ($new)"; else echo "$old -> $new"; fi
+EOF
+)"
+    e_res="$(limactl shell --workdir / "$VM_NAME" sudo -u agy-exec -H bash -s "$r" <<'EOF'
+set -euo pipefail
+d="$HOME/projects/$1/main"
+if [ ! -d "$d/.git" ]; then echo "missing"; exit 0; fi
+old="$(git -C "$d" rev-parse --short HEAD)"
+branch="$(git -C "$d" symbolic-ref --short HEAD 2>/dev/null || echo detached)"
+git -C "$d" fetch --prune origin --quiet
+if ! err="$(git -C "$d" pull --ff-only --quiet 2>&1)"; then
+  echo "SKIP ($branch: $(echo "$err" | head -n 1))"
+  exit 0
+fi
+new="$(git -C "$d" rev-parse --short HEAD)"
+if [ "$old" = "$new" ]; then echo "up to date ($new)"; else echo "$old -> $new"; fi
+EOF
+)"
+    printf "%-22s  coord: %-24s  exec: %s\n" "${r}:" "$c_res" "$e_res"
+  done
+}
+
 cmd_init() {
   ensure_vm_running
   local slug="${1:-}"
@@ -656,7 +709,22 @@ handoff_rule = (
     f"  - Codex CLI: `agy-vm codex-exec {repo} <id> <branch> [high|xhigh] [model]`\n"
     f"  - Grok Build: `agy-vm grok-exec {repo} <id> <branch> [high|xhigh] [model]`\n"
 )
-text = text.rstrip() + handoff_rule
+gauntlet_412_rule = (
+    "\n\n## Правила Gauntlet 4.12.0 (источники и параметры сессии)\n"
+    "- **Технологические источники вынесены в `gauntlet/SOURCES.md`:** ищи нужные строки через "
+    "`rg -i '<технология>' gauntlet/SOURCES.md`, не читая файл целиком. "
+    "Предметные источники проекта остаются в `gauntlet/CLAUDE.md` и `gauntlet/REFERENCE.md`.\n"
+    "- **Параметры сессии в промпте шага (приложение D):** при генерации промпта шага сохраняй "
+    "все 6 строк раздела `## Параметры сессии` (включая выбранный владельцем `Маршрут ревьюера`) "
+    "и добавляй поправки среды выбранного CLI.\n"
+    + (
+        "- **Свежесть статуса хуков `agy`:** проверяй, что `.git/gauntlet-hook/agy-session-status.txt` "
+        "свежий (`<= 10` минут, например `find .git/gauntlet-hook/agy-session-status.txt -mmin -10`); "
+        "если файл отсутствует или старше 10 минут — сообщи владельцу первой строкой.\n"
+        if engine == 'agy' else ""
+    )
+)
+text = text.rstrip() + gauntlet_412_rule + handoff_rule
 
 with open(dst, 'w', encoding='utf-8') as f:
     f.write(text)
@@ -1590,6 +1658,7 @@ usage() {
   agy-vm auth grok [coord|exec|both] [--key|--device-auth]      Авторизация Grok Build (grok login в ~/.grok или --key в keyring)
   agy-vm auth codex [coord|exec|both] [--key]                   Авторизация OpenAI Codex CLI (--device-auth или --key через stdin)
   agy-vm init <owner/repo>                                      Клонировать проект в agy-coord и agy-exec (например, my-org/my-project)
+  agy-vm pull [repo|all]                                        Подтянуть origin (fetch --prune + pull --ff-only) в coordinator и main
   agy-vm prompt [--agy|--claude|--codex|--grok] [repo]          Скопировать стартовый промпт координатора в буфер Mac (на лету из клона)
   agy-vm coord [--claude|--codex|--grok] [repo] [model] [eff]   Войти в tmux-сессию координатора (по умолч. agy: carbon, high)
   agy-vm step [--claude|--codex|--grok] [repo] <id> <branch>    Создать/открыть worktree шага (по умолч. agy: neon, high)
@@ -1616,6 +1685,7 @@ case "$SUBCMD" in
   stats)                     cmd_stats "$@" ;;
   top)                       cmd_top "$@" ;;
   init)                      cmd_init "$@" ;;
+  pull)                      cmd_pull "$@" ;;
   trust)                     cmd_trust "$@" ;;
   prompt)                    cmd_prompt "$@" ;;
   coord)                     cmd_coord "$@" ;;

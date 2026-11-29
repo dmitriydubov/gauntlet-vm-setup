@@ -352,6 +352,29 @@ else:
     with open(os.path.join(review_root, "PR_CONTEXT.md"), "w", encoding="utf-8") as f:
         f.write(f"# PR #{pr_num}: {title}\n\n- Repository: `{owner_repo}`\n- URL: {pr['url']}\n- Base: `{base_ref}` (merge-base `{merge_base}`)\n- Head: `{pr['headRefName']}` (`{head_sha}`)\n- Stats: `{pr['changedFiles']}` files (`+{pr['additions']} / -{pr['deletions']}`)\n\n## Changed files\n```text\n{diff_stat.strip()}\n```\n\n## PR Description & Comments\n```text\n{pr_comments.strip()}\n```\n")
 
+mech_lines = []
+base_stop_gate = os.path.join(base_dir, "gauntlet", "hooks", "stop_gate.py")
+base_prose_check = os.path.join(base_dir, "gauntlet", "tools", "prose_check.py")
+base_report_check = os.path.join(base_dir, "gauntlet", "tools", "report_check.py")
+if os.path.isfile(base_stop_gate):
+    mech_lines.append(
+        "\nОбязательные механические read-only проверки Gauntlet 4.12.0 "
+        f"(запускай СТРОГО из доверенной базы `{base_dir}`, НИКОГДА не запускай скрипты из проверяемой ветки `{head_dir}`):\n"
+        f"- Сверка диффа и sha256 для строки `Осмотрено: файлы диффа N из M`:\n"
+        f"  `(cd {shlex.quote(head_dir)} && python3 -I -B {shlex.quote(base_stop_gate)} --diff-digest {shlex.quote(merge_base)})`"
+    )
+    if os.path.isfile(base_prose_check):
+        mech_lines.append(
+            f"- Проверка правила 15 и ссылок в затронутых `.md`:\n"
+            f"  `python3 -I -B {shlex.quote(base_prose_check)} --repo {shlex.quote(head_dir)} --base {shlex.quote(merge_base)}`"
+        )
+    if os.path.isfile(base_report_check):
+        mech_lines.append(
+            f"- Если требуется `report_check.py`, вызывай только доверенную копию из базы:\n"
+            f"  `python3 -I -B {shlex.quote(base_report_check)} --run --repo {shlex.quote(head_dir)} <файл-отчёта>`"
+        )
+mech_block = ("\n".join(mech_lines) + "\n") if mech_lines else ""
+
 prompt = (
     f"Проведи независимое состязательное ревью PR #{pr_num} в репозитории {owner_repo} («{title}»).\n\n"
     f"Входы и изолированные рабочие копии (обе чистые, detached HEAD):\n"
@@ -368,6 +391,7 @@ prompt = (
     f"3. Каждую находку подтверди точным `файл:строка`, дословной цитатой и воспроизводимым доказательством "
     f"(команда + код выхода + вывод либо контрпример), проранжируй по серьёзности (`P1` / `P2` / `P3`). "
     f"В конце укажи `VERDICT: APPROVE` или `VERDICT: REQUEST_CHANGES` и остаточные риски.\n"
+    f"{mech_block}"
 )
 with open(os.path.join(review_root, "PROMPT.txt"), "w", encoding="utf-8") as f:
     f.write(prompt)
