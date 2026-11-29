@@ -1,6 +1,6 @@
 # Памятка: изолированная VM `agy-gauntlet` для Google Antigravity CLI (`agy`)
 
-> **Развёртывание на новом Mac (Apple Silicon) с нуля:** см. пошаговую инструкцию [SETUP-NEW-MAC.md](SETUP-NEW-MAC.md) и идемпотентный скрипт [bootstrap-mac.sh](bootstrap-mac.sh).
+> **Развёртывание на новом Mac (Apple Silicon) с нуля:** см. пошаговую инструкцию [SETUP-NEW-MAC.md](SETUP-NEW-MAC.md) и идемпотентный скрипт [bootstrap-mac.sh](bootstrap-mac.sh). Полный справочник команд: [COMMANDS.md](COMMANDS.md).
 
 ## 1. Архитектура и иерархия каталогов
 
@@ -33,48 +33,54 @@ agy-vm status         # статус VM, памяти, Docker, авториза�
 
 ### Инициализация нового проекта (Gauntlet или обычного Java / Node / TS)
 ```zsh
-agy-vm init dmitriydubov/rvl-online          # клон в оба контура + host.properties (0600) + промпт координатора + прогрев Gradle
-agy-vm init dmitriydubov/medius              # второй и последующие проекты (работают параллельно в своих каталогах)
+agy-vm init <owner>/project-a                # клон в оба контура + host.properties (0600) + промпт координатора + прогрев Gradle
+agy-vm init <owner>/project-b                # второй и последующие проекты (работают параллельно в своих каталогах)
 ```
 Если в репозитории присутствует `gauntlet/hooks/host_sizing.py`, команда `agy-vm init` автоматически генерирует `~/.config/gauntlet/host.properties` (`--emit-properties --target-layer user --profile safe`, права `0600`) в обоих контурах (`agy-coord` и `agy-exec`).
+
+> **Проект по умолчанию:** если в VM инициализирован **один** репозиторий, его имя можно не указывать (`agy-vm coord`, `agy-vm step s01 ...`). Если проектов несколько, передавайте `<repo>` первым аргументом или задайте свой проект по умолчанию в `~/.zshrc` / `~/.config/agy-vm/config`:
+> ```zsh
+> export AGY_DEFAULT_OWNER="<owner>"
+> export AGY_DEFAULT_REPO="project-a"
+> ```
 
 ### Работа с координатором серии (`agy-coord`, в `tmux` + `--remote-control`)
 ```zsh
 # 1. Скопировать готовый промпт координатора из VM прямо в буфер обмена macOS (Cmd+V):
-agy-vm prompt                       # по умолчанию --agy и rvl-online (или: agy-vm prompt --agy medius)
+agy-vm prompt [repo]                # для Antigravity (например: agy-vm prompt project-a)
 agy-vm prompt --claude [repo]       # стартовый промпт координатора для Claude Code CLI (общий plan.md)
 agy-vm prompt --codex [repo]        # стартовый промпт координатора для Codex CLI (общий plan.md)
 
 # 2. Открыть или вернуться в tmux-сессию координатора (по умолчанию Gemini 4 Carbon, High):
-agy-vm coord                        # по умолчанию rvl-online, gemini-4-carbon, high
-agy-vm coord neon xhigh             # запуск rvl-online на Gemini 4 Neon (XHigh)
-agy-vm coord medius carbon high     # для другого проекта (например, medius)
+agy-vm coord [repo]                 # Gemini 4 Carbon, High (например: agy-vm coord project-a)
+agy-vm coord neon xhigh             # проект по умолчанию на Gemini 4 Neon (XHigh)
+agy-vm coord project-b carbon high  # явный выбор проекта, модели и effort
 
 # Возобновление беседы после перезагрузки VM (если tmux-сессия была закрыта):
-agy-vm coord -c                     # последняя беседа
-agy-vm coord -r <CONVERSATION_ID>   # конкретная беседа по ID
+agy-vm coord [repo] -c              # последняя беседа
+agy-vm coord [repo] -r <CONV_ID>    # конкретная беседа по ID
 ```
 
 ### Открытие и возврат в рабочий шаг исполнителя (`agy-exec`, в `tmux` + `--remote-control`)
 > **Правило пустого старта:** `agy-vm step`, `agy-vm claude-exec` и `agy-vm codex-exec` для любого репозитория **всегда** открывают чистую интерактивную сессию с пустым полем ввода (без передачи промпта аргументом CLI и без `$(cat ...)` — контуры `agy-coord` и `agy-exec` изолированы правами `0700`). Координатор выводит готовый промпт шага целиком одним блоком кода в чат — скопируйте его и вставьте вручную в открывшееся окно исполнителя.
 
 ```zsh
-# Новый шаг в rvl-online — штатный режим (Gemini 4 Neon, High):
-agy-vm step k17 task/k17-contract-service-example high
+# Новый шаг в проекте по умолчанию (или единственном проекте VM) — Gemini 4 Neon (High):
+agy-vm step s01 task/s01-feature high
 
-# Новый шаг повышенной сложности (транзакции, блокировки, RabbitMQ, конкурентность — XHigh):
-agy-vm step k17 task/k17-contract-service-example xhigh
+# Новый шаг повышенной сложности (транзакции, блокировки, брокер, конкурентность — XHigh):
+agy-vm step s01 task/s01-feature xhigh
 
 # Новый шаг на Gemini 4 Carbon (High):
-agy-vm step k17 task/k17-contract-service-example high carbon
+agy-vm step s01 task/s01-feature high carbon
 
-# Новый шаг в другом репозитории (например, medius):
-agy-vm step medius m01 feat/initial-impl high
+# Новый шаг в конкретном репозитории (при работе с несколькими проектами):
+agy-vm step project-b m01 feat/initial-impl high
 
 # Мгновенный возврат в уже открытый шаг (присоединяется к живому tmux или запускает agy -c):
-agy-vm step k17 -c
-agy-vm step medius m01 -c
-agy-vm step k17 -r <CONVERSATION_ID>
+agy-vm step s01 -c
+agy-vm step project-b m01 -c
+agy-vm step s01 -r <CONVERSATION_ID>
 ```
 
 ### Обслуживание рабочих копий, резервные Claude Code, Codex CLI, Grok и shell

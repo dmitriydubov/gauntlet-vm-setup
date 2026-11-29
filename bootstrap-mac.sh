@@ -145,8 +145,12 @@ Bootstrap complete! Manual authorization & project setup checklist:
    agy-vm auth grok                   # Grok Build CLI (grok login or --key)
 
 3. Initialize your repositories (clones both contours, generates host.properties & warms Gradle):
-   agy-vm init dmitriydubov/rvl-online
-   agy-vm init dmitriydubov/<repo>    # e.g. dmitriydubov/medius
+   agy-vm init <owner>/<repo>         # e.g. my-org/project-a
+   agy-vm init <owner>/<other-repo>   # e.g. my-org/project-b
+
+   (Optional: set default repo in ~/.zshrc or ~/.config/agy-vm/config:
+    export AGY_DEFAULT_OWNER="<owner>"
+    export AGY_DEFAULT_REPO="<repo>")
 
 4. Verify VM & CLI status:
    agy-vm status

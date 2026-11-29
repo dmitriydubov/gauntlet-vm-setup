@@ -1,6 +1,6 @@
 # Инструкция работы и справочник команд `agy-vm` (MacBook)
 
-Инфраструктура развёрнута в изолированной Lima VM `agy-gauntlet` (`12 vCPU / 14 GiB RAM`, внутренний `ext4`, нулевой доступ к файлам Mac). Управляющие скрипты на Mac лежат в `~/vm-setup`, команда `agy-vm` доступна из любой папки терминала и работает с любым подключённым репозиторием (`rvl-online`, `medius`, `quorum-code` и др.).
+Инфраструктура развёрнута в изолированной Lima VM `agy-gauntlet` (`12 vCPU / 14 GiB RAM`, внутренний `ext4`, нулевой доступ к файлам Mac). Управляющие скрипты на Mac лежат в `~/vm-setup`, команда `agy-vm` доступна из любой папки терминала и работает с любым подключённым репозиторием (`project-a`, `project-b` и др.).
 
 Внутри VM настроены 4 CLI-инструмента с общим кэшем Gradle, Docker (`CgroupDriver=systemd`) и профилем `host.properties`:
 - **Google Antigravity CLI (`agy`)** — основной движок координатора и исполнителя;
@@ -24,9 +24,9 @@ agy-vm stop       # корректно погасить VM и освободит
 ```
 
 > [!TIP]
-> Чтобы подтянуть свежий `main` в базовых клонах проекта (например, `rvl-online` или `medius`) перед стартом серии:
+> Чтобы подтянуть свежий `main` в базовых клонах проекта (например, `project-a` или `project-b`) перед стартом серии:
 > ```zsh
-> REPO=rvl-online   # или medius
+> REPO=project-a   # имя вашего репозитория
 > limactl shell agy-gauntlet sudo -iu agy-coord git -C "/home/agy-coord/projects/$REPO/coordinator" pull --ff-only
 > limactl shell agy-gauntlet sudo -iu agy-exec  git -C "/home/agy-exec/projects/$REPO/main" pull --ff-only
 > ```
@@ -38,13 +38,13 @@ agy-vm stop       # корректно погасить VM и освободит
 **При первом старте новой серии:**
 1. Скопируйте стартовый промпт координатора нужного проекта в буфер обмена Mac:
    ```zsh
-   agy-vm prompt                 # rvl-online (по умолчанию)
-   agy-vm prompt medius          # для проекта medius (аналогично с --claude или --codex)
+   agy-vm prompt                 # если в VM один проект или задан AGY_DEFAULT_REPO
+   agy-vm prompt project-b       # явный выбор проекта (аналогично с --claude или --codex)
    ```
 2. Откройте сессию координатора (`Gemini 4 Carbon (High)` по умолчанию):
    ```zsh
-   agy-vm coord                  # rvl-online
-   agy-vm coord medius           # для проекта medius
+   agy-vm coord                  # проект по умолчанию / единственный в VM
+   agy-vm coord project-b        # явный выбор проекта
    ```
 3. В открывшемся пустом окне вставьте промпт через `Cmd + V` и нажмите `Enter`.
    Координатор пришлёт статус хуков и разрешений и сообщит, что ждёт первую задачу.
@@ -54,25 +54,25 @@ agy-vm stop       # корректно погасить VM и освободит
 
 **При возврате к уже идущей серии (после сна или перезагрузки Mac):**
 ```zsh
-agy-vm coord -c                  # или: agy-vm coord medius -c
+agy-vm coord -c                  # или: agy-vm coord project-b -c
 ```
 
 ---
 
 ### Шаг 3. Запустить пустую сессию Исполнителя шага и переслать промпт вручную (Окно терминала №2)
 
-Команды запуска исполнителя (`agy-vm step`, `agy-vm claude-exec`, `agy-vm codex-exec`) **никогда не зашивают промпт при старте** — они только поднимают изолированный `git worktree` на нужной ветке и открывают **чистую интерактивную сессию с пустым полем ввода**, куда вы сами вставляете промпт из окна Координатора (или любой свой промпт для `rvl-online`, `medius` и других проектов).
+Команды запуска исполнителя (`agy-vm step`, `agy-vm claude-exec`, `agy-vm codex-exec`) **никогда не зашивают промпт при старте** — они только поднимают изолированный `git worktree` на нужной ветке и открывают **чистую интерактивную сессию с пустым полем ввода**, куда вы сами вставляете промпт из окна Координатора (или любой свой промпт для любого подключённого проекта).
 
 Откройте соседнюю вкладку терминала Mac и запустите чистую сессию исполнителя:
 
 ```zsh
-# Проект по умолчанию (rvl-online):
-agy-vm step k17 task/k17-example high               # пустая сессия на Gemini 4 Neon (High)
-agy-vm step k17 task/k17-example xhigh              # повышенная сложность: Neon (XHigh)
-agy-vm step k17 task/k17-example high carbon        # на Gemini 4 Carbon (High)
+# Проект по умолчанию (или единственный проект в VM):
+agy-vm step s01 task/s01-example high               # пустая сессия на Gemini 4 Neon (High)
+agy-vm step s01 task/s01-example xhigh              # повышенная сложность: Neon (XHigh)
+agy-vm step s01 task/s01-example high carbon        # на Gemini 4 Carbon (High)
 
-# Другой проект (например, medius — указывается первым аргументом):
-agy-vm step medius m04 task/m04-example high        # пустая сессия исполнителя в репозитории medius
+# Конкретный проект при работе с несколькими репозиториями (указывается первым аргументом):
+agy-vm step project-b m04 task/m04-example high     # пустая сессия исполнителя в репозитории project-b
 ```
 
 Дальше внутри открывшегося пустого окна исполнителя:
@@ -145,12 +145,12 @@ agy-vm stop                                                 # остановка
 agy-vm status                                               # статус VM, RAM/диска, Docker, авторизации всех CLI и tmux
 
 # --- Подключение репозитория и доверие путей ---
-agy-vm init dmitriydubov/rvl-online                         # уже выполнено
-agy-vm init dmitriydubov/medius                             # подключение любого следующего проекта (сначала дать доступ PAT)
+agy-vm init <owner>/project-a                               # клон в оба контура + host.properties + прогрев Gradle
+agy-vm init <owner>/project-b                               # подключение любого следующего проекта (сначала дать доступ PAT)
 agy-vm trust [repo]                                         # обновить trustedWorkspaces (agy) и точечное доверие ~/.codex
 
 # --- Генерация стартового промпта Координатора в буфер Mac (Cmd+V) ---
-agy-vm prompt [repo]                                        # для Antigravity (по умолчанию rvl-online)
+agy-vm prompt [repo]                                        # для Antigravity (по умолчанию единственный проект или AGY_DEFAULT_REPO)
 agy-vm prompt --claude [repo]                               # для Claude Code CLI (на тот же общий plan.md)
 agy-vm prompt --codex [repo]                                # для OpenAI Codex CLI (на тот же общий plan.md)
 

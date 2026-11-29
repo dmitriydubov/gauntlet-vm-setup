@@ -445,9 +445,11 @@ def main() -> None:
     agy_allow = list(AGY_COMMON_COMMANDS) + read_urls
     if role == "coord":
         agy_allow.extend(AGY_COORD_EXTRA_ALLOW)
-        default_plan_rule = f"write_file({home}/projects/rvl-online/plan/)"
-        if default_plan_rule not in agy_allow:
-            agy_allow.append(default_plan_rule)
+        for entry in sorted(os.listdir(projects_root)):
+            if not entry.startswith(".") and os.path.isdir(os.path.join(projects_root, entry)):
+                plan_rule = f"write_file({home}/projects/{entry}/plan/)"
+                if plan_rule not in agy_allow:
+                    agy_allow.append(plan_rule)
         for prev in agy_existing.get("permissions", {}).get("allow", []):
             if prev.startswith(f"write_file({home}/projects/") and prev.endswith("/plan/)") and prev not in agy_allow:
                 agy_allow.append(prev)
@@ -480,12 +482,18 @@ def main() -> None:
     claude_allow = list(CLAUDE_COMMON_COMMANDS) + web_fetches
     if role == "coord":
         claude_allow.extend(CLAUDE_COORD_EXTRA_ALLOW)
+        existing_repos = [
+            entry for entry in sorted(os.listdir(projects_root))
+            if not entry.startswith(".") and os.path.isdir(os.path.join(projects_root, entry))
+        ]
         for prefix in ("Read", "Edit", "Write"):
             r_glob = f"{prefix}({home}/projects/*/plan/**)"
-            r_rvl = f"{prefix}({home}/projects/rvl-online/plan/**)"
-            for r in (r_glob, r_rvl):
-                if r not in claude_allow:
-                    claude_allow.append(r)
+            if r_glob not in claude_allow:
+                claude_allow.append(r_glob)
+            for repo_name in existing_repos:
+                r_repo = f"{prefix}({home}/projects/{repo_name}/plan/**)"
+                if r_repo not in claude_allow:
+                    claude_allow.append(r_repo)
         for prev in claude_existing.get("permissions", {}).get("allow", []):
             if "/plan/" in prev and prev not in claude_allow:
                 claude_allow.append(prev)

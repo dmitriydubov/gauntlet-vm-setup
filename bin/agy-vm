@@ -4,10 +4,38 @@ set -euo pipefail
 
 SCRIPT_DIR="${0:A:h}"
 REPO_ROOT="${SCRIPT_DIR:h}"
+# Optional user-local overrides (outside git): AGY_DEFAULT_OWNER, AGY_DEFAULT_REPO, AGY_VM_NAME
+if [ -f "${HOME}/.config/agy-vm/config" ]; then
+  source "${HOME}/.config/agy-vm/config"
+fi
 VM_NAME="${AGY_VM_NAME:-agy-gauntlet}"
 VM_YAML="${AGY_VM_YAML:-${REPO_ROOT}/agy-gauntlet.lima.yaml}"
-DEFAULT_OWNER="${AGY_DEFAULT_OWNER:-dmitriydubov}"
-DEFAULT_REPO="${AGY_DEFAULT_REPO:-rvl-online}"
+DEFAULT_OWNER="${AGY_DEFAULT_OWNER:-}"
+DEFAULT_REPO="${AGY_DEFAULT_REPO:-}"
+
+# Resolve default repo: AGY_DEFAULT_REPO -> single initialized project in VM -> helpful error
+resolve_default_repo() {
+  local contour="${1:-agy-coord}"
+  if [ -n "$DEFAULT_REPO" ]; then
+    printf '%s\n' "${DEFAULT_REPO##*/}"
+    return 0
+  fi
+  local found=()
+  local line
+  while IFS= read -r line; do
+    [ -n "$line" ] && found+=("$line")
+  done < <(vm_exec_user "$contour" 'find "$HOME/projects" -mindepth 1 -maxdepth 1 -type d ! -name ".*" -printf "%f\n" 2>/dev/null | sort' || true)
+  if [ ${#found[@]} -eq 1 ]; then
+    printf '%s\n' "${found[1]}"
+    return 0
+  elif [ ${#found[@]} -eq 0 ]; then
+    echo "Ошибка: в VM ещё нет инициализированных проектов. Сначала выполните: agy-vm init <owner/repo>" >&2
+    return 1
+  else
+    echo "Ошибка: в VM подключено несколько проектов (${(j:, :)found}). Укажите <repo> явно или задайте AGY_DEFAULT_REPO=<repo> (в ~/.zshrc или ~/.config/agy-vm/config)." >&2
+    return 1
+  fi
+}
 
 # Enforce empty interactive start for executor sessions (step / claude-exec / codex-exec)
 reject_cli_prompt_args() {
@@ -159,9 +187,21 @@ cmd_status() {
 
 cmd_init() {
   ensure_vm_running
-  local slug="${1:-${DEFAULT_OWNER}/${DEFAULT_REPO}}"
+  local slug="${1:-}"
+  if [ -z "$slug" ] && [ -n "$DEFAULT_OWNER" ] && [ -n "$DEFAULT_REPO" ]; then
+    slug="${DEFAULT_OWNER}/${DEFAULT_REPO}"
+  fi
+  if [ -z "$slug" ]; then
+    echo "Использование: agy-vm init <owner/repo>   (например: agy-vm init my-org/my-project)" >&2
+    exit 1
+  fi
   if [[ "$slug" != */* ]]; then
-    slug="${DEFAULT_OWNER}/${slug}"
+    if [ -n "$DEFAULT_OWNER" ]; then
+      slug="${DEFAULT_OWNER}/${slug}"
+    else
+      echo "Ошибка: укажите полный формат <owner/repo> (или задайте AGY_DEFAULT_OWNER)." >&2
+      exit 1
+    fi
   fi
   local repo="${slug##*/}"
 
@@ -368,7 +408,7 @@ import os, re, subprocess, sys
 engine = os.environ['ENGINE']
 repo = os.environ['REPO']
 repo_slug = os.environ.get('REPO_SLUG', '').strip()
-default_owner = os.environ.get('DEFAULT_OWNER', 'dmitriydubov')
+default_owner = os.environ.get('DEFAULT_OWNER', '').strip()
 
 base = os.path.expanduser(f'~/projects/{repo}')
 coord_dir = os.path.join(base, 'coordinator')
@@ -388,9 +428,9 @@ if not repo_slug:
             text=True, stderr=subprocess.DEVNULL
         ).strip()
         m = re.search(r'[:/]([^/:]+/[^/]+?)(?:\.git)?$', url)
-        repo_slug = m.group(1) if m else f'{default_owner}/{repo}'
+        repo_slug = m.group(1) if m else (f'{default_owner}/{repo}' if default_owner else repo)
     except Exception:
-        repo_slug = f'{default_owner}/{repo}'
+        repo_slug = f'{default_owner}/{repo}' if default_owner else repo
 
 modules_raw = ''
 props_path = os.path.join(coord_dir, 'gauntlet/config/gauntlet.properties')
@@ -499,8 +539,12 @@ cmd_prompt() {
       *) break ;;
     esac
   done
-  local repo="${1:-$DEFAULT_REPO}"
-  repo="${repo##*/}"
+  local repo="${1:-}"
+  if [ -n "$repo" ]; then
+    repo="${repo##*/}"
+  else
+    repo="$(resolve_default_repo agy-coord)"
+  fi
   local dst
   dst="$(render_coord_prompt "$engine" "$repo" | tail -n 1 | tr -d '\r')"
   vm_exec_user agy-coord "cat ${(qq)dst}" | pbcopy
@@ -546,6 +590,9 @@ cmd_coord() {
         [ ${#pos[@]} -ge 3 ] && effort="${pos[3]}"
         ;;
     esac
+  fi
+  if [ -z "$repo" ]; then
+    repo="$(resolve_default_repo agy-coord)"
   fi
 
   local session_name="coord-${repo//[^a-zA-Z0-9_-]/-}"
@@ -604,6 +651,9 @@ cmd_claude_coord() {
         if [ ${#pos[@]} -ge 3 ]; then effort="${pos[3]}"; fi
         ;;
     esac
+  fi
+  if [ -z "$repo" ]; then
+    repo="$(resolve_default_repo agy-coord)"
   fi
 
   local session_name="claude-coord-${repo//[^a-zA-Z0-9_-]/-}"
@@ -668,6 +718,9 @@ cmd_codex_coord() {
         if [ ${#pos[@]} -ge 3 ]; then effort="${pos[3]}"; fi
         ;;
     esac
+  fi
+  if [ -z "$repo" ]; then
+    repo="$(resolve_default_repo agy-coord)"
   fi
 
   local session_name="codex-coord-${repo//[^a-zA-Z0-9_-]/-}"
@@ -764,7 +817,7 @@ cmd_step() {
       echo "Ошибка (step): лишние позиционные аргументы (промпт не передаётся аргументом CLI — окно исполнителя всегда открывается пустым)." >&2
       exit 1
     fi
-    repo="$DEFAULT_REPO"
+    repo="$(resolve_default_repo agy-exec)"
     step_id="${pos[1]}"
     [ ${#pos[@]} -ge 2 ] && branch="${pos[2]}"
     [ ${#pos[@]} -ge 3 ] && effort="${pos[3]}"
@@ -871,6 +924,7 @@ cmd_claude_exec() {
       echo "Ошибка (claude-exec): лишние позиционные аргументы (промпт не передаётся аргументом CLI — окно исполнителя всегда открывается пустым)." >&2
       exit 1
     fi
+    repo="$(resolve_default_repo agy-exec)"
     step_id="${pos[1]}"
     if [ ${#pos[@]} -ge 2 ]; then branch="${pos[2]}"; fi
     if [ ${#pos[@]} -ge 3 ]; then effort="${pos[3]}"; fi
@@ -955,6 +1009,7 @@ cmd_codex_exec() {
   if [ "$first_is_repo" = "true" ]; then
     repo="$first"; step_id="${pos[2]}"; rest=("${pos[@]:2}")
   else
+    repo="$(resolve_default_repo agy-exec)"
     step_id="${pos[1]}"; rest=("${pos[@]:1}")
   fi
 
@@ -1176,7 +1231,7 @@ usage() {
   agy-vm auth claude [coord|exec|both] [--console]              Авторизация резервного Claude Code CLI (по умолч. оба контура)
   agy-vm auth grok [coord|exec|both] [--key|--device-auth]      Авторизация Grok Build (grok login в ~/.grok или --key в keyring)
   agy-vm auth codex [coord|exec|both] [--key]                   Авторизация OpenAI Codex CLI (--device-auth или --key через stdin)
-  agy-vm init [owner/repo]                                      Клонировать проект в agy-coord и agy-exec (по умолч. dmitriydubov/rvl-online)
+  agy-vm init <owner/repo>                                      Клонировать проект в agy-coord и agy-exec (например, my-org/my-project)
   agy-vm prompt [--agy|--claude|--codex] [repo]                 Скопировать стартовый промпт координатора в буфер Mac (на лету из клона)
   agy-vm coord [--claude|--codex] [repo] [model] [effort]       Войти в tmux-сессию координатора (по умолч. agy: carbon, high)
   agy-vm step [--claude|--codex] [repo] <id> <branch> [effort]  Создать/открыть worktree шага (по умолч. agy: neon, high)

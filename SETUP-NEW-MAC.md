@@ -53,7 +53,7 @@ cd ~/vm-setup
 > [!TIP]
 > **Автоматический подбор параллелизма Gauntlet:** вручную угадывать число шардов не нужно. При каждом `agy-vm init <owner/repo>`, если в репозитории есть `gauntlet/hooks/host_sizing.py`, скрипт автоматически пересчитает безопасные значения под фактические CPU и RAM вашей VM и запишет `~/.config/gauntlet/host.properties` (`--emit-properties --target-layer user --profile safe`, права `0600`) в обоих контурах (`agy-coord` и `agy-exec`).
 >
-> Если вы поменяете `cpus` / `memory` в уже существующей VM (`limactl edit agy-gauntlet`), просто перезапустите VM (`agy-vm stop && agy-vm start`) и повторите `agy-vm init dmitriydubov/<repo>` — `host.properties` обновится автоматически.
+> Если вы поменяете `cpus` / `memory` в уже существующей VM (`limactl edit agy-gauntlet`), просто перезапустите VM (`agy-vm stop && agy-vm start`) и повторите `agy-vm init <owner>/<repo>` — `host.properties` обновится автоматически.
 
 ---
 
@@ -92,8 +92,8 @@ cd ~/vm-setup
 
 * **Token name:** например, `agy-gauntlet-vm`
 * **Expiration:** 30–90 дней (рекомендуется регулярная ротация)
-* **Resource owner:** ваш аккаунт (`dmitriydubov` или организация)
-* **Repository access:** **Only select repositories** — выберите только нужные рабочие репозитории (например, `rvl-online`, `medius`)
+* **Resource owner:** ваш аккаунт GitHub или организация (`<owner>`)
+* **Repository access:** **Only select repositories** — выберите только нужные рабочие репозитории (например, `project-a`, `project-b`)
 * **Repository permissions:**
 
 | Право (Repository permission) | Уровень доступа | Зачем нужно |
@@ -176,18 +176,25 @@ agy-vm status
 
 ---
 
-## 7. Подключение проектов и мульти-проектный цикл (`rvl-online` и `medius`)
+## 7. Подключение проектов и мульти-проектный цикл (`project-a` и `project-b`)
 
 Одна VM `agy-gauntlet` обслуживает сразу несколько независимых репозиториев. Каждый проект получает собственные каталоги `/home/agy-coord/projects/<repo>/` и `/home/agy-exec/projects/<repo>/`, отдельные `plan/plan.md` и раздельные `tmux`-сессии.
 
 ### Шаг 7.1. Инициализация репозиториев
 
 ```zsh
-# Основной проект (по умолчанию в agy-vm)
-agy-vm init dmitriydubov/rvl-online
+# Первый проект:
+agy-vm init <owner>/project-a
 
-# Второй проект (например, medius — предварительно добавьте его в Fine-grained PAT)
-agy-vm init dmitriydubov/medius
+# Второй проект (предварительно добавьте его в Fine-grained PAT):
+agy-vm init <owner>/project-b
+```
+
+Если в VM подключён только **один** репозиторий, имя `<repo>` в командах `agy-vm prompt` / `coord` / `step` можно опускать. При работе с несколькими проектами либо передавайте `<repo>` первым аргументом, либо задайте проект по умолчанию локально (вне git) в `~/.zshrc` или `~/.config/agy-vm/config`:
+
+```zsh
+export AGY_DEFAULT_OWNER="<owner>"
+export AGY_DEFAULT_REPO="project-a"
 ```
 
 Для каждого репозитория `agy-vm init` автоматически:
@@ -202,43 +209,43 @@ agy-vm init dmitriydubov/medius
 > [!IMPORTANT]
 > **Правило пустого старта исполнителя:**
 > - Контуры `agy-coord` (где хранятся `plan/plan.md` и `plan/precheck/step-<N>-prompt.md`) и `agy-exec` изолированы правами ОС (`chmod 0700`): исполнитель физически не имеет доступа к файлам координатора.
-> - Команды `agy-vm step`, `agy-vm claude-exec` и `agy-vm codex-exec` для **любого** репозитория (`rvl-online`, `medius` и др.) **всегда** открывают чистую интерактивную сессию с пустым полем ввода — передача промпта аргументом CLI (включая `-p`, `--prompt`, `$(cat ...)` или позиционный текст) заблокирована.
+> - Команды `agy-vm step`, `agy-vm claude-exec` и `agy-vm codex-exec` для **любого** репозитория (`project-a`, `project-b` и др.) **всегда** открывают чистую интерактивную сессию с пустым полем ввода — передача промпта аргументом CLI (включая `-p`, `--prompt`, `$(cat ...)` или позиционный текст) заблокирована.
 > - Координатор по встроенному правилу `agy-vm prompt` всегда выводит готовый промпт шага **целиком одним блоком кода прямо в чат**. Владелец копирует этот блок и вручную вставляет (`Cmd+V` -> `Enter`) в открывшееся пустое окно исполнителя.
 
-#### Пример 1: работа над `rvl-online` (репозиторий по умолчанию)
+#### Пример 1: работа над `project-a`
 ```zsh
-# Вкладка 1 — Координатор rvl-online:
-agy-vm prompt                           # скопировать стартовый промпт координатора в буфер Mac
-agy-vm coord                            # открыть tmux-сессию coord-rvl-online (Cmd+V -> Enter)
-# (альтернативные движки: agy-vm prompt --claude && agy-vm claude-coord
-#                         agy-vm prompt --codex  && agy-vm codex-coord)
+# Вкладка 1 — Координатор project-a:
+agy-vm prompt project-a                 # скопировать стартовый промпт координатора в буфер Mac
+agy-vm coord project-a                  # открыть tmux-сессию coord-project-a (Cmd+V -> Enter)
+# (альтернативные движки: agy-vm prompt --claude project-a && agy-vm claude-coord project-a
+#                         agy-vm prompt --codex project-a  && agy-vm codex-coord project-a)
 
-# Вкладка 2 — Исполнитель шага rvl-online (открывается ПУСТЫМ, затем Cmd+V промпта из чата координатора):
-agy-vm step k17 task/k17-example high
+# Вкладка 2 — Исполнитель шага project-a (открывается ПУСТЫМ, затем Cmd+V промпта из чата координатора):
+agy-vm step project-a s01 task/s01-example high
 # (или на Claude / Codex:
-#  agy-vm claude-exec k17 task/k17-example high
-#  agy-vm codex-exec k17 task/k17-example high)
+#  agy-vm claude-exec project-a s01 task/s01-example high
+#  agy-vm codex-exec project-a s01 task/s01-example high)
 
 # Возврат в уже созданный шаг:
-agy-vm step k17 -c
+agy-vm step project-a s01 -c
 ```
 
-#### Пример 2: параллельная работа над `medius`
+#### Пример 2: параллельная работа над `project-b`
 ```zsh
-# Вкладка 3 — Координатор medius:
-agy-vm prompt medius                    # скопировать стартовый промпт координатора medius в буфер Mac
-agy-vm coord medius                     # открыть tmux-сессию coord-medius (Cmd+V -> Enter)
-# (альтернативные движки: agy-vm prompt --claude medius && agy-vm claude-coord medius
-#                         agy-vm prompt --codex medius  && agy-vm codex-coord medius)
+# Вкладка 3 — Координатор project-b:
+agy-vm prompt project-b                 # скопировать стартовый промпт координатора project-b в буфер Mac
+agy-vm coord project-b                  # открыть tmux-сессию coord-project-b (Cmd+V -> Enter)
+# (альтернативные движки: agy-vm prompt --claude project-b && agy-vm claude-coord project-b
+#                         agy-vm prompt --codex project-b  && agy-vm codex-coord project-b)
 
-# Вкладка 4 — Исполнитель шага medius (открывается ПУСТЫМ, затем Cmd+V промпта из чата координатора):
-agy-vm step medius m01 feat/m01-example high
+# Вкладка 4 — Исполнитель шага project-b (открывается ПУСТЫМ, затем Cmd+V промпта из чата координатора):
+agy-vm step project-b m01 feat/m01-example high
 # (или на Claude / Codex:
-#  agy-vm claude-exec medius m01 feat/m01-example high
-#  agy-vm codex-exec medius m01 feat/m01-example high)
+#  agy-vm claude-exec project-b m01 feat/m01-example high
+#  agy-vm codex-exec project-b m01 feat/m01-example high)
 
-# Возврат в уже созданный шаг medius:
-agy-vm step medius m01 -c
+# Возврат в уже созданный шаг project-b:
+agy-vm step project-b m01 -c
 ```
 
 ---
