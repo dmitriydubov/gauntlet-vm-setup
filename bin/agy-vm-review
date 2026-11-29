@@ -311,16 +311,31 @@ if not git_src:
         if r_cl.returncode != 0:
             fail(f"не удалось клонировать кэш '{owner_repo}': {r_cl.stderr.strip()}")
 
-r_pr = subprocess.run(["gh", "pr", "view", pr_num, "-R", owner_repo, "--json", "number,title,baseRefName,headRefName,headRefOid,url,changedFiles,additions,deletions"], capture_output=True, text=True)
+r_pr = subprocess.run(["gh", "pr", "view", pr_num, "-R", owner_repo, "--json", "number,title,state,baseRefName,baseRefOid,headRefName,headRefOid,mergeCommit,url,changedFiles,additions,deletions"], capture_output=True, text=True)
 if r_pr.returncode != 0:
     fail(f"не удалось получить PR #{pr_num} в {owner_repo}: {r_pr.stderr.strip()}")
 pr = json.loads(r_pr.stdout)
-base_ref, title = pr["baseRefName"], pr["title"]
+base_ref, title, pr_state = pr["baseRefName"], pr["title"], (pr.get("state") or "").upper()
 
 reviews_base = os.path.join(home, "reviews")
 os.makedirs(reviews_base, mode=0o700, exist_ok=True)
 review_root = os.path.join(reviews_base, f"{engine}-{re.sub(r'[^A-Za-z0-9._-]', '__', owner_repo)}-pr{pr_num}")
 head_dir, base_dir, repro_dir = (os.path.join(review_root, s) for s in ("head", "base", "repro"))
+
+def fetch_refs(refspecs):
+    f_env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    r_f = subprocess.run(["git", "-C", git_src, "fetch", "--quiet", "origin", *refspecs], env=f_env, capture_output=True, text=True)
+    if r_f.returncode != 0:
+        r_f = subprocess.run(["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential", "-C", git_src, "fetch", "--quiet", "origin", *refspecs], env=f_env, capture_output=True, text=True)
+    return r_f
+
+def ensure_commit(sha):
+    if not sha or not re.match(r"^[0-9a-fA-F]{7,40}$", sha):
+        return False
+    if subprocess.run(["git", "-C", git_src, "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True).returncode == 0:
+        return True
+    fetch_refs([sha])
+    return subprocess.run(["git", "-C", git_src, "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True).returncode == 0
 
 if resume == "1" and os.path.isdir(head_dir) and os.path.isdir(base_dir):
     head_sha = subprocess.check_output(["git", "-C", head_dir, "rev-parse", "HEAD"], text=True).strip()
@@ -328,15 +343,27 @@ if resume == "1" and os.path.isdir(head_dir) and os.path.isdir(base_dir):
 else:
     resume = "0"
     ref_h, ref_b = f"refs/review/{engine}-pr-{pr_num}-head", f"refs/review/{engine}-pr-{pr_num}-base"
-    f_env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
-    refspecs = [f"+refs/pull/{pr_num}/head:{ref_h}", f"+refs/heads/{base_ref}:{ref_b}"]
-    r_f = subprocess.run(["git", "-C", git_src, "fetch", "--quiet", "origin", *refspecs], env=f_env, capture_output=True, text=True)
-    if r_f.returncode != 0:
-        r_f = subprocess.run(["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential", "-C", git_src, "fetch", "--quiet", "origin", *refspecs], env=f_env, capture_output=True, text=True)
+    r_f = fetch_refs([f"+refs/pull/{pr_num}/head:{ref_h}", f"+refs/heads/{base_ref}:{ref_b}"])
     if r_f.returncode != 0:
         fail(f"git fetch PR #{pr_num} не удался: {r_f.stderr.strip()}")
     head_sha = subprocess.check_output(["git", "-C", git_src, "rev-parse", ref_h], text=True).strip()
-    merge_base = subprocess.check_output(["git", "-C", git_src, "merge-base", ref_b, head_sha], text=True).strip()
+    r_mb = subprocess.run(["git", "-C", git_src, "merge-base", ref_b, head_sha], capture_output=True, text=True)
+    merge_base = r_mb.stdout.strip() if r_mb.returncode == 0 else ""
+    if pr_state == "MERGED" or not merge_base or merge_base == head_sha:
+        cand_base = ""
+        base_oid = (pr.get("baseRefOid") or "").strip()
+        if base_oid and base_oid != head_sha and ensure_commit(base_oid):
+            cand_base = base_oid
+        if not cand_base:
+            mc_oid = ((pr.get("mergeCommit") or {}).get("oid") or "").strip()
+            if mc_oid and ensure_commit(mc_oid):
+                r_p1 = subprocess.run(["git", "-C", git_src, "rev-parse", "--verify", f"{mc_oid}^1"], capture_output=True, text=True)
+                if r_p1.returncode == 0 and r_p1.stdout.strip() and r_p1.stdout.strip() != head_sha:
+                    cand_base = r_p1.stdout.strip()
+        if cand_base:
+            merge_base = cand_base
+    if not merge_base or merge_base == head_sha:
+        fail(f"BASE_SHA совпал с HEAD_SHA ({head_sha[:12]}) или не определён для PR #{pr_num} (state={pr_state}).")
     for wt in (head_dir, base_dir):
         if os.path.exists(wt):
             subprocess.run(["git", "-C", git_src, "worktree", "remove", "--force", wt], capture_output=True)
@@ -350,28 +377,74 @@ else:
     diff_stat = subprocess.run(["git", "-C", head_dir, "diff", "--name-status", merge_base, head_sha], capture_output=True, text=True).stdout
     pr_comments = subprocess.run(["gh", "pr", "view", pr_num, "-R", owner_repo, "--comments"], capture_output=True, text=True).stdout
     with open(os.path.join(review_root, "PR_CONTEXT.md"), "w", encoding="utf-8") as f:
-        f.write(f"# PR #{pr_num}: {title}\n\n- Repository: `{owner_repo}`\n- URL: {pr['url']}\n- Base: `{base_ref}` (merge-base `{merge_base}`)\n- Head: `{pr['headRefName']}` (`{head_sha}`)\n- Stats: `{pr['changedFiles']}` files (`+{pr['additions']} / -{pr['deletions']}`)\n\n## Changed files\n```text\n{diff_stat.strip()}\n```\n\n## PR Description & Comments\n```text\n{pr_comments.strip()}\n```\n")
+        f.write(f"# PR #{pr_num}: {title}\n\n- Repository: `{owner_repo}`\n- State: `{pr_state}`\n- URL: {pr['url']}\n- Base: `{base_ref}` (base `{merge_base}`)\n- Head: `{pr['headRefName']}` (`{head_sha}`)\n- Stats: `{pr['changedFiles']}` files (`+{pr['additions']} / -{pr['deletions']}`)\n\n## Changed files\n```text\n{diff_stat.strip()}\n```\n\n## PR Description & Comments\n```text\n{pr_comments.strip()}\n```\n")
+
+if not merge_base or merge_base == head_sha:
+    fail(f"BASE_SHA совпал с HEAD_SHA ({head_sha[:12]}) для PR #{pr_num}; перезапустите без -c.")
+
+def has_412_kit(root):
+    if not root or not os.path.isdir(root):
+        return False
+    sg = os.path.join(root, "gauntlet", "hooks", "stop_gate.py")
+    pc = os.path.join(root, "gauntlet", "tools", "prose_check.py")
+    if not (os.path.isfile(sg) and os.path.isfile(pc)):
+        return False
+    try:
+        return "--diff-digest" in open(sg, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return False
+
+def unpack_trusted_bundle(bundle_path, dst_root):
+    try:
+        text = open(bundle_path, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return False
+    want = ("gauntlet/hooks/", "gauntlet/tools/")
+    wrote = 0
+    for m in re.finditer(r"^===== BEGIN FILE (.+?) =====\n(.*?)\n===== END FILE \1 =====$", text, re.S | re.M):
+        rel, body = m.group(1), m.group(2)
+        if not (rel.startswith(want) and rel.endswith(".py")):
+            continue
+        out = os.path.join(dst_root, rel)
+        os.makedirs(os.path.dirname(out), mode=0o700, exist_ok=True)
+        with open(out, "w", encoding="utf-8", newline="\n") as f:
+            f.write(body)
+        wrote += 1
+    return wrote > 0 and has_412_kit(dst_root)
+
+trusted_root, trusted_desc = "", ""
+if has_412_kit(base_dir):
+    trusted_root, trusted_desc = base_dir, f"доверенной базы `{base_dir}`"
+else:
+    ref_main = "/home/agy-exec/projects/gauntlet-developer/main"
+    ref_cands = [ref_main] + sorted(glob.glob("/tmp/gauntlet-*") + glob.glob("/tmp/u-4.*"))
+    for cand in ref_cands:
+        if has_412_kit(cand):
+            trusted_root, trusted_desc = cand, f"доверенного эталона `{cand}`"
+            break
+    if not trusted_root:
+        bundle_fp = os.path.join(ref_main, "gauntlet-kit-bundle.md")
+        tk_dir = os.path.join(review_root, "trusted-kit")
+        if os.path.isfile(bundle_fp) and unpack_trusted_bundle(bundle_fp, tk_dir):
+            trusted_root, trusted_desc = tk_dir, f"доверенного эталона `{tk_dir}` (из `{bundle_fp}`)"
 
 mech_lines = []
-base_stop_gate = os.path.join(base_dir, "gauntlet", "hooks", "stop_gate.py")
-base_prose_check = os.path.join(base_dir, "gauntlet", "tools", "prose_check.py")
-base_report_check = os.path.join(base_dir, "gauntlet", "tools", "report_check.py")
-if os.path.isfile(base_stop_gate):
+if trusted_root:
+    t_stop_gate = os.path.join(trusted_root, "gauntlet", "hooks", "stop_gate.py")
+    t_prose_check = os.path.join(trusted_root, "gauntlet", "tools", "prose_check.py")
+    t_report_check = os.path.join(trusted_root, "gauntlet", "tools", "report_check.py")
     mech_lines.append(
         "\nОбязательные механические read-only проверки Gauntlet 4.12.0 "
-        f"(запускай СТРОГО из доверенной базы `{base_dir}`, НИКОГДА не запускай скрипты из проверяемой ветки `{head_dir}`):\n"
+        f"(запускай СТРОГО из {trusted_desc}, НИКОГДА не запускай скрипты из проверяемой ветки `{head_dir}`):\n"
         f"- Сверка диффа и sha256 для строки `Осмотрено: файлы диффа N из M`:\n"
-        f"  `(cd {shlex.quote(head_dir)} && python3 -I -B {shlex.quote(base_stop_gate)} --diff-digest {shlex.quote(merge_base)})`"
+        f"  `(cd {shlex.quote(head_dir)} && python3 -I -B {shlex.quote(t_stop_gate)} --diff-digest {shlex.quote(merge_base)})`\n"
+        f"- Проверка правила 15 и ссылок в затронутых `.md`:\n"
+        f"  `python3 -I -B {shlex.quote(t_prose_check)} --repo {shlex.quote(head_dir)} --base {shlex.quote(merge_base)}`"
     )
-    if os.path.isfile(base_prose_check):
+    if os.path.isfile(t_report_check):
         mech_lines.append(
-            f"- Проверка правила 15 и ссылок в затронутых `.md`:\n"
-            f"  `python3 -I -B {shlex.quote(base_prose_check)} --repo {shlex.quote(head_dir)} --base {shlex.quote(merge_base)}`"
-        )
-    if os.path.isfile(base_report_check):
-        mech_lines.append(
-            f"- Если требуется `report_check.py`, вызывай только доверенную копию из базы:\n"
-            f"  `python3 -I -B {shlex.quote(base_report_check)} --run --repo {shlex.quote(head_dir)} <файл-отчёта>`"
+            f"- Если требуется `report_check.py`, вызывай только доверенную копию:\n"
+            f"  `python3 -I -B {shlex.quote(t_report_check)} --run --repo {shlex.quote(head_dir)} <файл-отчёта>`"
         )
 mech_block = ("\n".join(mech_lines) + "\n") if mech_lines else ""
 
@@ -398,8 +471,31 @@ with open(os.path.join(review_root, "PROMPT.txt"), "w", encoding="utf-8") as f:
 
 q = shlex.quote
 if engine in ("fable", "opus"):
+    claude_settings = os.path.join(review_root, "claude-review-settings.json")
+    claude_cfg = {
+        "permissions": {
+            "allow": [
+                "Read", "Glob", "Grep", "Agent", "Task",
+                "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)",
+                "Bash(git status:*)", "Bash(git grep:*)", "Bash(git merge-base:*)",
+                "Bash(git rev-parse:*)", "Bash(rg:*)", "Bash(wc:*)", "Bash(cmp:*)",
+                "Bash(python3 -I -B:*)",
+            ],
+            "deny": [
+                "Edit", "Write", "NotebookEdit",
+                "Bash(git push:*)", "Bash(git commit:*)",
+                "Bash(git rebase:*)", "Bash(git reset:*)",
+                "Bash(gh pr merge:*)",
+            ],
+        }
+    }
+    with open(claude_settings, "w", encoding="utf-8") as f:
+        json.dump(claude_cfg, f, indent=2)
+        f.write("\n")
+    os.chmod(claude_settings, 0o600)
+    extra_dir = f" --add-dir {q(trusted_root)}" if (trusted_root and not trusted_root.startswith(review_root + os.sep)) else ""
     cont = " -c" if resume == "1" else ""
-    cmd = f"exec claude --model {q(model)} --effort {q(effort)} --setting-sources user --add-dir {q(review_root)} --disallowedTools Edit Write NotebookEdit {q('Bash(git push*)')} {q('Bash(git commit*)')} {q('Bash(git rebase*)')} {q('Bash(git reset*)')} {q('Bash(gh pr merge*)')}{cont}"
+    cmd = f"exec claude --model {q(model)} --effort {q(effort)} --setting-sources user --settings {q(claude_settings)} --add-dir {q(review_root)}{extra_dir} --disallowedTools Edit Write NotebookEdit {q('Bash(git push*)')} {q('Bash(git commit*)')} {q('Bash(git rebase*)')} {q('Bash(git reset*)')} {q('Bash(gh pr merge*)')}{cont}"
 elif engine == "astra":
     tail = " resume --last" if resume == "1" else ""
     cfg_eff = 'model_reasoning_effort="' + effort + '"'
