@@ -19,6 +19,9 @@
 agy-vm status     # проверить состояние VM, авторизацию всех CLI и открытые сессии tmux
 agy-vm start      # запустить VM, если она остановлена
 
+# Мониторинг CPU / RAM / процессов VM в реальном времени (btop, доустанавливает при первом запуске):
+limactl shell agy-gauntlet bash -c 'command -v btop >/dev/null || sudo apt-get install -y -qq btop; exec btop'
+
 # По окончании работы (сначала штатно выйти из активных окон агентов через /exit или Ctrl+D):
 agy-vm stop       # корректно погасить VM и освободить 14 GiB RAM на Mac
 ```
@@ -143,6 +146,7 @@ agy-vm auth grok                   # device-code в ~/.grok (или: agy-vm auth
 agy-vm start                                                # запуск VM (гасит старый lima 'docker', если он запущен)
 agy-vm stop                                                 # остановка VM после работы (освобождает 14 GiB RAM)
 agy-vm status                                               # статус VM, RAM/диска, Docker, авторизации всех CLI и tmux
+limactl shell agy-gauntlet bash -c 'command -v btop >/dev/null || sudo apt-get install -y -qq btop; exec btop' # мониторинг VM в реальном времени
 
 # --- Подключение репозитория и доверие путей ---
 agy-vm init <owner>/project-a                               # клон в оба контура + host.properties + прогрев Gradle

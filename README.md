@@ -29,6 +29,9 @@
 agy-vm start          # запустить agy-gauntlet (автоматически гасит фоновый lima 'docker', если он запущен)
 agy-vm stop           # остановить agy-gauntlet
 agy-vm status         # статус VM, памяти, Docker, авторизации gh/agy/claude/grok/codex и активных tmux-сессий
+
+# Мониторинг CPU / RAM / дисков / процессов внутри VM в реальном времени (btop):
+limactl shell agy-gauntlet bash -c 'command -v btop >/dev/null || sudo apt-get install -y -qq btop; exec btop'
 ```
 
 ### Инициализация нового проекта (Gauntlet или обычного Java / Node / TS)

@@ -24,7 +24,7 @@ echo "==> [2/7] Installing base system packages, OpenJDK 21 + 25, bubblewrap, po
 apt-get update -qq
 apt-get install -y -qq \
   ca-certificates curl wget gnupg lsb-release apt-transport-https \
-  git tmux jq bubblewrap ripgrep unzip zip xz-utils tar file procps psmisc lsof \
+  git tmux jq btop bubblewrap ripgrep unzip zip xz-utils tar file procps psmisc lsof \
   openjdk-21-jdk openjdk-25-jdk-headless java-common poppler-utils \
   python3 python3-venv python3-pip python3-secretstorage python3-cryptography python3-gi \
   dbus-user-session gnome-keyring libsecret-1-0 libsecret-tools

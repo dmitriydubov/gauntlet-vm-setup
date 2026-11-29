@@ -259,6 +259,9 @@ agy-vm start          # запустить VM (гасит фоновый lima 'd
 agy-vm status         # статус VM, памяти, Docker, авторизаций и активных tmux-сессий
 agy-vm stop           # остановить VM после работы и вернуть RAM хостовому Mac
 agy-vm trust [repo]   # пересобрать trustedWorkspaces (agy) и точечное доверие ~/.codex/config.toml
+
+# Мониторинг CPU / RAM / дисков / процессов VM в реальном времени (btop):
+limactl shell agy-gauntlet bash -c 'command -v btop >/dev/null || sudo apt-get install -y -qq btop; exec btop'
 ```
 
 Если вы обновили репозиторий `~/vm-setup` (`git pull`), повторно прогоните `./bootstrap-mac.sh` — он идемпотентно обновит настройки Mac, скрипты внутри VM и конфиги обоих пользователей, не удаляя клонированные проекты, историю сессий и сохранённые авторизации.
