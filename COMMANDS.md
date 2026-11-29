@@ -136,6 +136,22 @@ agy-vm auth grok                   # device-code в ~/.grok (или: agy-vm auth
 - Пишущие роли (`specifier`, `hardener`, основной кодер) всегда исполняются внутри активного движка (`agy`, `claude` или `codex`).
 - Read-only карточки пред-проверки (`precheck-*`) и `reviewer` при `subagents.route=ask` координатор предложит отправить во внешний `codex` (`codex exec --sandbox read-only` без сети и без доверия временной копии) или `grok` (`grok --sandbox read-only` через `bwrap`).
 
+### 4. Независимое внешнее ревью PR (`Fable`, `Opus`, `Astra`, `Grok`) внутри VM
+Подкоманда `agy-vm review` сама выкачивает голову PR и `merge-base` в изолированные read-only `git worktree` внутри `/home/agy-exec/reviews/<engine>-<repo>-pr<N>/{head,base}`, кладёт готовый промпт ревью в буфер обмена Mac и открывает чистую сессию без `GAUNTLET_GUARD=off` и без загрузки недоверенных хуков из ветки PR (работает и для любого `[owner/]repo` без предварительного `agy-vm init`):
+```zsh
+# Вкладка 1 — Fable (Claude Fable 5.2, --model fable, effort=high) или Opus (Claude Opus 5.5, --model opus, effort=high):
+agy-vm review --fable <owner>/project-a 18     # в открывшемся окне: Cmd+V и Enter
+agy-vm review --opus  <owner>/project-a 18     # экономный ежедневный вариант на Opus 5.5
+
+# Вкладка 2 — Astra (Codex gpt-6.2-astra, effort=xhigh, --sandbox read-only):
+agy-vm review --astra <owner>/project-a 18     # в открывшемся окне: Cmd+V и Enter
+
+# Забрать готовые отчёты (вместе с таблицами без переносов строк TUI) прямо в буфер Mac:
+agy-vm review --copy all 18                    # или отдельно: --copy fable / --copy opus / --copy astra
+agy-vm review --list                           # список активных копий ревью и чистота git-дерева
+agy-vm review --clean                          # очистить ~/reviews и git worktree после мержа
+```
+
 ---
 
 ## Полный справочник команд `agy-vm` на Mac
@@ -173,6 +189,15 @@ agy-vm claude-exec [repo] <step> -c                         # вернуться
 agy-vm codex-exec [repo] <step> <branch> [effort] [model]   # пустая сессия в Codex CLI (по умолч. gpt-6.2-sol High)
 agy-vm codex-exec [repo] <step> -c                          # вернуться в worktree шага в Codex
 
+# --- Независимое внешнее ревью PR (изолированные head + merge-base в ~/reviews, read-only) ---
+agy-vm review --fable [owner/]repo <PR> [effort] [model] [-c] # Claude Fable 5.2 (--model fable, effort=high)
+agy-vm review --opus  [owner/]repo <PR> [effort] [model] [-c] # Claude Opus 5.5  (--model opus, effort=high)
+agy-vm review --astra [owner/]repo <PR> [effort] [model] [-c] # Codex gpt-6.2-astra (effort=xhigh, --sandbox read-only)
+agy-vm review --grok  [owner/]repo <PR> [effort] [model]      # Grok 4.7 XHigh (--sandbox read-only)
+agy-vm review --copy  <fable|opus|astra|all> [PR]             # вытащить чистый Markdown отчёта из JSONL в pbcopy
+agy-vm review --list                                          # проверить активные копии ревью и чистоту git-дерева
+agy-vm review --clean                                         # удалить временные копии ~/reviews и worktree
+
 # --- Авторизация сервисов и движков внутри VM ---
 agy-vm auth coord                                           # переавторизовать gh и agy у agy-coord
 agy-vm auth exec                                            # переавторизовать gh и agy у agy-exec
@@ -202,7 +227,25 @@ agy-vm shell admin                                          # сервисный
 | `/exit` (или `Ctrl + D`) | Корректный выход с сохранением `CONVERSATION_ID` |
 
 > [!NOTE]
-> **Профилактика `Model unavailable` (`unexpected EOF` на 60s) при работе через VPN:**
-> 1. Внутри VM `net.ipv4.tcp_keepalive_time=25` прописан постоянно в `/etc/sysctl.d/99-gauntlet.conf`, а на Mac `./bootstrap-mac.sh` ставит постоянный `/Library/LaunchDaemons/com.local.tcpkeepalive.plist` (`keepidle=25000`, `keepintvl=10000`). Проверить: `sysctl net.inet.tcp.keepidle net.inet.tcp.keepintvl`.
-> 2. Глобальный `~/.gemini/GEMINI.md` (на Mac и в обоих контурах VM) ограничивает вызовы `write_to_file` / `replace_file_content` до 120 строк.
-> 3. Не копите 200+ шагов в одной сессии без `/compact` (для исполнителя шага это выполняется само собой — каждый шаг открывается в свежей пустой сессии `agy-vm step`).
+> **Постоянная защита от `Model unavailable` (`unexpected EOF` на 60s) и переносимость на другой Mac:**
+> 1. **Глобальное правило чанков (`~/.gemini/GEMINI.md` на Mac и у `agy-coord` / `agy-exec`):** во всех сессиях `agy` автоматически действует лимит `<= 120` строк на один вызов `write_to_file` / `replace_file_content` (запас до 60-секундного серверного таймаута шлюза CloudCode).
+> 2. **Параллелизм строго через `host.properties`, а не `~/.gradle/gradle.properties`:** ключи `gauntlet.gherkinShards` и `gauntlet.pitThreads` удаляются из `~/.gradle/gradle.properties` (иначе при переносе на компьютер с другим объёмом RAM они перебьют авторасчёт и вызовут OOM). Профиль вычисляется автоматически через `gauntlet/hooks/host_sizing.py` в `~/.config/gauntlet/host.properties`.
+> 3. **Постоянный TCP KeepAlive (25 с):** прописан внутри VM (`/etc/sysctl.d/99-gauntlet.conf`) и на самом Mac (`/Library/LaunchDaemons/com.local.tcpkeepalive.plist`, применяется сам после каждой перезагрузки).
+> 4. **Передача многострочных скриптов в VM:** в установочных скриптах многострочный Python/Bash подаётся только через `stdin` (`sudo -u <user> -H python3 - <<'EOF'`), без `sudo -iu <user> python3 -c '...'`.
+> 5. Если в сверхдлинной сессии (300+ шагов) всё же мелькнул баннер `Model unavailable`, не ждите 9 ретраев и не пишите голое `продолжай`: нажмите **`Esc`**, выполните `/compact` и напишите: `разбивай правки на куски до 80 строк и продолжай`.
+
+---
+
+## Мониторинг ресурсов VM и быстрое копирование Markdown-отчётов
+
+```zsh
+# Живой TUI-мониторинг ядер, RAM, диска и процессов внутри VM (выход — q):
+agy-vm top
+
+# Разовый снимок (нагрузка Mac VZ + CPU/PSI/RAM + топ-15 по RSS + живые Testcontainers):
+agy-vm stats
+
+# Скопировать длинный отчёт/таблицу из VM в буфер обмена Mac без переноса строк терминала:
+# (сначала попросить агента сохранить текст в /tmp/report.md)
+limactl shell agy-gauntlet cat /tmp/report.md | pbcopy
+```

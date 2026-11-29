@@ -167,6 +167,7 @@ echo ""
 echo "==> [4/7] Installing symlink ${SCRIPT_DIR}/bin/agy-vm -> ~/.local/bin/agy-vm"
 chmod +x \
   "${SCRIPT_DIR}/bin/agy-vm" \
+  "${SCRIPT_DIR}/bin/agy-vm-review" \
   "${SCRIPT_DIR}/scripts/provision-system.sh" \
   "${SCRIPT_DIR}/scripts/preload-images.sh" \
   "${SCRIPT_DIR}/scripts/setup-user.sh" \

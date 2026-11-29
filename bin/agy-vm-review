@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+
+VM_NAME = os.environ.get("AGY_VM_NAME", "agy-gauntlet")
+EXEC_USER = os.environ.get("AGY_EXEC_USER", "agy-exec")
+DEFAULT_REPO = os.environ.get("AGY_DEFAULT_REPO", "")
+
+USAGE = "\n".join([
+    "Использование:",
+    "  agy-vm review --fable [owner/]repo <PR> [effort] [model] [-c]   # Claude Fable 5.2 (по умолч. fable, high)",
+    "  agy-vm review --opus  [owner/]repo <PR> [effort] [model] [-c]   # Claude Opus 5.5  (по умолч. opus, high)",
+    "  agy-vm review --astra [owner/]repo <PR> [effort] [model] [-c]   # Codex CLI        (по умолч. gpt-6.2-astra, xhigh)",
+    "  agy-vm review --grok  [owner/]repo <PR> [effort] [model]        # Grok CLI         (по умолч. grok-4.7, xhigh)",
+    "  agy-vm review --copy  <fable|opus|astra|all> [PR]               # скопировать Markdown-отчёт ревью в буфер Mac",
+    "  agy-vm review --list                                            # список подготовленных копий ревью в VM",
+    "  agy-vm review --clean                                           # удалить временные копии ревью и git worktree",
+    "",
+    "Примеры:",
+    "  agy-vm review --fable <owner>/project-a 18",
+    "  agy-vm review --opus  <owner>/project-a 18",
+    "  agy-vm review --astra <owner>/project-a 18",
+    "  agy-vm review --copy  all 18",
+    "  agy-vm review --clean",
+])
+
+GUEST_SCRIPT = r'''
+import glob, json, os, re, shlex, shutil, subprocess, sys
+
+mode = sys.argv[1]
+args = sys.argv[2:]
+home = os.path.expanduser("~")
+user_bins = [os.path.join(home, ".local/bin"), os.path.join(home, ".npm-global/bin"), os.path.join(home, "bin")]
+os.environ["PATH"] = ":".join(user_bins + [os.environ.get("PATH", ""), "/usr/local/bin", "/usr/bin", "/bin"])
+
+def fail(msg):
+    sys.stderr.write(f"Ошибка: {msg}\n")
+    raise SystemExit(1)
+
+if mode == "list":
+    root = os.path.join(home, "reviews")
+    entries = sorted(d for d in (os.listdir(root) if os.path.isdir(root) else []) if os.path.isdir(os.path.join(root, d)))
+    if not entries:
+        print("Активных копий ревью нет (~/reviews пуст).")
+        raise SystemExit(0)
+    for name in entries:
+        head = os.path.join(root, name, "head")
+        sha, dirty = "-", "-"
+        if os.path.isdir(head):
+            r1 = subprocess.run(["git", "-C", head, "rev-parse", "--short", "HEAD"], capture_output=True, text=True)
+            sha = r1.stdout.strip() if r1.returncode == 0 else "err"
+            r2 = subprocess.run(["git", "-C", head, "status", "--porcelain"], capture_output=True, text=True)
+            dirty = "clean" if (r2.returncode == 0 and not r2.stdout.strip()) else "DIRTY"
+        print(f"{name:52s}  HEAD={sha:10s}  tree={dirty}")
+    raise SystemExit(0)
+
+if mode == "clean":
+    reviews = os.path.join(home, "reviews")
+    removed = 0
+    if os.path.isdir(reviews):
+        for name in os.listdir(reviews):
+            shutil.rmtree(os.path.join(reviews, name), ignore_errors=True)
+            removed += 1
+    git_dirs = glob.glob(os.path.join(home, "projects", "*", "main")) + glob.glob(os.path.join(home, ".cache", "gauntlet-review-repos", "*.git"))
+    for gd in git_dirs:
+        if os.path.isdir(gd):
+            subprocess.run(["git", "-C", gd, "worktree", "prune"], capture_output=True)
+            refs = subprocess.run(["git", "-C", gd, "for-each-ref", "--format=%(refname)", "refs/review/"], capture_output=True, text=True)
+            for ref in refs.stdout.splitlines():
+                if ref.strip():
+                    subprocess.run(["git", "-C", gd, "update-ref", "-d", ref.strip()], capture_output=True)
+    print(f"Очищено каталогов ревью в ~/reviews: {removed}; git worktree prune выполнен.")
+    raise SystemExit(0)
+
+if mode == "copy":
+    target, pr_filter = args[0], args[1].strip()
+
+    def claude_last(path):
+        last_id, texts, final = None, [], None
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                try: rec = json.loads(raw)
+                except ValueError: continue
+                if not isinstance(rec, dict) or rec.get("type") != "assistant": continue
+                msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
+                cnt = msg.get("content")
+                if isinstance(cnt, str): cnt = [{"type": "text", "text": cnt}]
+                if not isinstance(cnt, list): continue
+                mid = msg.get("id") or rec.get("requestId") or rec.get("uuid")
+                if mid != last_id:
+                    if texts: final = "\n".join(texts)
+                    last_id, texts = mid, []
+                for b in cnt:
+                    if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str) and b["text"].strip():
+                        texts.append(b["text"])
+        return "\n".join(texts) if texts else final
+
+    def codex_last(path):
+        final = None
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                try: rec = json.loads(raw)
+                except ValueError: continue
+                if not isinstance(rec, dict): continue
+                rt, pl = rec.get("type"), rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+                if rt == "response_item" and pl.get("role") == "assistant" and pl.get("type") in (None, "message"):
+                    cnt = pl.get("content")
+                    if isinstance(cnt, str) and cnt.strip(): final = cnt
+                    elif isinstance(cnt, list):
+                        pts = [c.get("text", "") for c in cnt if isinstance(c, dict) and c.get("type") in ("output_text", "text") and c.get("text", "").strip()]
+                        if pts: final = "\n".join(pts)
+                elif rt == "event_msg":
+                    pt = pl.get("type")
+                    if pt == "agent_message" and isinstance(pl.get("message"), str) and pl["message"].strip():
+                        final = pl["message"]
+                    elif pt == "item_completed":
+                        it = pl.get("item") if isinstance(pl.get("item"), dict) else pl
+                        if it.get("type") in ("AgentMessage", "agent_message") and isinstance(it.get("text"), str) and it["text"].strip():
+                            final = it["text"]
+        return final
+
+    def scan(files, marker, extractor, read_cwd, allow_fallback):
+        for prefer in ((True, False) if (allow_fallback and not pr_filter) else (True,)):
+            for p in files:
+                cwd = read_cwd(p)
+                if pr_filter and f"-pr{pr_filter}/head" not in cwd: continue
+                if prefer and marker not in cwd: continue
+                if not prefer and "/reviews/" in cwd: continue
+                txt = extractor(p)
+                if txt and txt.strip(): return txt.strip(), cwd or p
+        return None, None
+
+    def cwd_claude(p):
+        with open(p, encoding="utf-8", errors="replace") as f:
+            for _ in range(25):
+                ln = f.readline()
+                if not ln: break
+                try:
+                    o = json.loads(ln)
+                    if isinstance(o, dict) and o.get("cwd"): return o["cwd"]
+                except ValueError: pass
+        return ""
+
+    def cwd_codex(p):
+        with open(p, encoding="utf-8", errors="replace") as f:
+            try:
+                o = json.loads(f.readline() or "null")
+                if isinstance(o, dict) and isinstance(o.get("payload"), dict): return o["payload"].get("cwd", "")
+            except ValueError: pass
+        return ""
+
+    sections = []
+    fb = target != "all"
+    c_files = None
+    for eng, label in (("fable", "Fable (Claude Fable)"), ("opus", "Opus (Claude Opus)")):
+        if target in (eng, "all"):
+            if c_files is None:
+                c_files = sorted((p for p in glob.glob(os.path.join(home, ".claude", "projects", "*", "*.jsonl")) if "/subagents/" not in p), key=os.path.getmtime, reverse=True)
+            txt, src = scan(c_files, f"/reviews/{eng}-", claude_last, cwd_claude, fb)
+            if txt:
+                sections.append(f"# Внешнее ревью — {label}\n\n{txt}" if target == "all" else txt)
+                sys.stderr.write(f"[{eng}] источник: {src}\n")
+            elif target == eng:
+                fail(f"не найден непустой ответ {eng} в ~/.claude/projects.")
+    if target in ("astra", "all"):
+        ch = os.environ.get("CODEX_HOME") or os.path.join(home, ".codex")
+        x_files = sorted(glob.glob(os.path.join(ch, "sessions", "*", "*", "*", "rollout-*.jsonl")), key=os.path.getmtime, reverse=True)
+        txt, src = scan(x_files, "/reviews/astra-", codex_last, cwd_codex, fb)
+        if txt:
+            sections.append(f"# Внешнее ревью — Astra (Codex)\n\n{txt}" if target == "all" else txt)
+            sys.stderr.write(f"[astra] источник: {src}\n")
+        elif target == "astra":
+            fail("не найден непустой ответ Astra (Codex) в ~/.codex/sessions.")
+    if not sections:
+        fail("не найдены ответы ревью (fable / opus / astra).")
+    sys.stdout.write("\n\n---\n\n".join(sections) + "\n")
+    raise SystemExit(0)
+engine, resume, default_repo = args[0], args[1], args[2]
+pos = [x for x in args[3:] if x]
+if not pos:
+    fail("укажите номер PR (например: agy-vm review --fable owner/repo 18)")
+
+m_url = re.match(r"^https?://github\.com/([^/]+/[^/]+)/pull/(\d+)", pos[0])
+if m_url:
+    repo_arg, pr_num, rest = m_url.group(1), m_url.group(2), pos[1:]
+elif re.match(r"^#?\d+$", pos[0]):
+    repo_arg, pr_num, rest = default_repo.strip(), pos[0].lstrip("#"), pos[1:]
+else:
+    if len(pos) < 2 or not re.match(r"^#?\d+$", pos[1]):
+        fail(f"ожидался формат: agy-vm review --{engine} [owner/]repo <номер-PR> [effort] [model]")
+    repo_arg, pr_num, rest = pos[0].strip().rstrip("/"), pos[1].lstrip("#"), pos[2:]
+
+def_effort, def_model = {"fable": ("high", "fable"), "opus": ("high", "opus"), "astra": ("xhigh", "gpt-6.2-astra"), "grok": ("xhigh", "grok-4.7")}[engine]
+effort = rest[0] if len(rest) >= 1 else def_effort
+model = rest[1] if len(rest) >= 2 else def_model
+
+if not repo_arg:
+    cfg = os.path.join(home, ".config", "agy-vm", "default-repo")
+    if os.path.isfile(cfg):
+        repo_arg = open(cfg, encoding="utf-8").read().strip()
+if not repo_arg:
+    pr_root = os.path.join(home, "projects")
+    cands = sorted(d for d in (os.listdir(pr_root) if os.path.isdir(pr_root) else []) if os.path.isdir(os.path.join(pr_root, d, "main")))
+    if len(cands) == 1:
+        repo_arg = cands[0]
+    elif len(cands) > 1:
+        fail(f"в ~/projects несколько репозиториев ({', '.join(cands)}). Укажите нужный: agy-vm review --{engine} <repo> {pr_num}")
+    else:
+        fail(f"репозиторий не указан. Передайте owner/repo: agy-vm review --{engine} owner/repo {pr_num}")
+
+repo_arg = re.sub(r"\.git$", "", repo_arg)
+local_main = os.path.join(home, "projects", repo_arg.split("/")[-1], "main")
+git_src, owner_repo = "", ""
+if os.path.exists(os.path.join(local_main, ".git")):
+    r_url = subprocess.run(["git", "-C", local_main, "remote", "get-url", "origin"], capture_output=True, text=True)
+    m_rem = re.search(r"github\.com[:/]([^/]+/[^/\s]+?)(?:\.git)?$", r_url.stdout.strip())
+    if m_rem and ("/" not in repo_arg or m_rem.group(1).lower() == repo_arg.lower()):
+        git_src, owner_repo = local_main, m_rem.group(1)
+
+if not git_src:
+    r_gh = subprocess.run(["gh", "repo", "view", repo_arg, "--json", "nameWithOwner", "-q", ".nameWithOwner"], capture_output=True, text=True)
+    if r_gh.returncode != 0 or not r_gh.stdout.strip():
+        fail(f"не удалось разрешить '{repo_arg}' через gh внутри VM ({r_gh.stderr.strip() or 'проверьте доступ PAT'}).")
+    owner_repo = r_gh.stdout.strip()
+    cache_root = os.path.join(home, ".cache", "gauntlet-review-repos")
+    os.makedirs(cache_root, mode=0o700, exist_ok=True)
+    git_src = os.path.join(cache_root, re.sub(r"[^A-Za-z0-9._-]", "__", owner_repo) + ".git")
+    if not os.path.isdir(git_src):
+        r_cl = subprocess.run(["gh", "repo", "clone", owner_repo, git_src, "--", "--bare", "--quiet"], capture_output=True, text=True)
+        if r_cl.returncode != 0:
+            fail(f"не удалось клонировать кэш '{owner_repo}': {r_cl.stderr.strip()}")
+
+r_pr = subprocess.run(["gh", "pr", "view", pr_num, "-R", owner_repo, "--json", "number,title,baseRefName,headRefName,headRefOid,url,changedFiles,additions,deletions"], capture_output=True, text=True)
+if r_pr.returncode != 0:
+    fail(f"не удалось получить PR #{pr_num} в {owner_repo}: {r_pr.stderr.strip()}")
+pr = json.loads(r_pr.stdout)
+base_ref, title = pr["baseRefName"], pr["title"]
+
+reviews_base = os.path.join(home, "reviews")
+os.makedirs(reviews_base, mode=0o700, exist_ok=True)
+review_root = os.path.join(reviews_base, f"{engine}-{re.sub(r'[^A-Za-z0-9._-]', '__', owner_repo)}-pr{pr_num}")
+head_dir, base_dir, repro_dir = (os.path.join(review_root, s) for s in ("head", "base", "repro"))
+
+if resume == "1" and os.path.isdir(head_dir) and os.path.isdir(base_dir):
+    head_sha = subprocess.check_output(["git", "-C", head_dir, "rev-parse", "HEAD"], text=True).strip()
+    merge_base = subprocess.check_output(["git", "-C", base_dir, "rev-parse", "HEAD"], text=True).strip()
+else:
+    resume = "0"
+    ref_h, ref_b = f"refs/review/{engine}-pr-{pr_num}-head", f"refs/review/{engine}-pr-{pr_num}-base"
+    f_env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    refspecs = [f"+refs/pull/{pr_num}/head:{ref_h}", f"+refs/heads/{base_ref}:{ref_b}"]
+    r_f = subprocess.run(["git", "-C", git_src, "fetch", "--quiet", "origin", *refspecs], env=f_env, capture_output=True, text=True)
+    if r_f.returncode != 0:
+        r_f = subprocess.run(["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential", "-C", git_src, "fetch", "--quiet", "origin", *refspecs], env=f_env, capture_output=True, text=True)
+    if r_f.returncode != 0:
+        fail(f"git fetch PR #{pr_num} не удался: {r_f.stderr.strip()}")
+    head_sha = subprocess.check_output(["git", "-C", git_src, "rev-parse", ref_h], text=True).strip()
+    merge_base = subprocess.check_output(["git", "-C", git_src, "merge-base", ref_b, head_sha], text=True).strip()
+    for wt in (head_dir, base_dir):
+        if os.path.exists(wt):
+            subprocess.run(["git", "-C", git_src, "worktree", "remove", "--force", wt], capture_output=True)
+            shutil.rmtree(wt, ignore_errors=True)
+    subprocess.run(["git", "-C", git_src, "worktree", "prune"], capture_output=True)
+    os.makedirs(review_root, mode=0o700, exist_ok=True)
+    shutil.rmtree(repro_dir, ignore_errors=True)
+    os.makedirs(repro_dir, mode=0o700, exist_ok=True)
+    for wt, sha in ((head_dir, head_sha), (base_dir, merge_base)):
+        subprocess.check_call(["git", "-C", git_src, "worktree", "add", "--force", "--detach", wt, sha], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    diff_stat = subprocess.run(["git", "-C", head_dir, "diff", "--name-status", merge_base, head_sha], capture_output=True, text=True).stdout
+    pr_comments = subprocess.run(["gh", "pr", "view", pr_num, "-R", owner_repo, "--comments"], capture_output=True, text=True).stdout
+    with open(os.path.join(review_root, "PR_CONTEXT.md"), "w", encoding="utf-8") as f:
+        f.write(f"# PR #{pr_num}: {title}\n\n- Repository: `{owner_repo}`\n- URL: {pr['url']}\n- Base: `{base_ref}` (merge-base `{merge_base}`)\n- Head: `{pr['headRefName']}` (`{head_sha}`)\n- Stats: `{pr['changedFiles']}` files (`+{pr['additions']} / -{pr['deletions']}`)\n\n## Changed files\n```text\n{diff_stat.strip()}\n```\n\n## PR Description & Comments\n```text\n{pr_comments.strip()}\n```\n")
+
+prompt = (
+    f"Проведи независимое состязательное ревью PR #{pr_num} в репозитории {owner_repo} («{title}»).\n\n"
+    f"Входы и изолированные рабочие копии (обе чистые, detached HEAD):\n"
+    f"- Голова PR ({head_sha[:12]}): `.` (текущий рабочий каталог)\n"
+    f"- База сравнения merge-base ({merge_base[:12]}, ветка {base_ref}): `../base`\n"
+    f"- Карточка PR, список файлов и комментарии: `../PR_CONTEXT.md`\n"
+    f"- Каталог для временных репро-файлов вне git-дерева: `../repro`\n\n"
+    f"Правила ревью:\n"
+    f"1. Рабочие деревья `.` и `../base` не правь (`git status --porcelain` должен остаться пустым), "
+    f"коммиты и push не делай, ничего на GitHub сам не публикуй без отдельной команды в чате.\n"
+    f"2. Сравни голову против базы (`git diff {merge_base}..HEAD`), прочитай затронутые файлы целиком и проверь: "
+    f"корректность логики, граничные случаи, обходы проверок (security / guard / gate gaming), соответствие правилам "
+    f"репозитория и отсутствие регрессий относительно `../base`. Временные файлы при проверках держи только в `../repro` (`PYTHONDONTWRITEBYTECODE=1`).\n"
+    f"3. Каждую находку подтверди точным `файл:строка`, дословной цитатой и воспроизводимым доказательством "
+    f"(команда + код выхода + вывод либо контрпример), проранжируй по серьёзности (`P1` / `P2` / `P3`). "
+    f"В конце укажи `VERDICT: APPROVE` или `VERDICT: REQUEST_CHANGES` и остаточные риски.\n"
+)
+with open(os.path.join(review_root, "PROMPT.txt"), "w", encoding="utf-8") as f:
+    f.write(prompt)
+
+q = shlex.quote
+if engine in ("fable", "opus"):
+    cont = " -c" if resume == "1" else ""
+    cmd = f"exec claude --model {q(model)} --effort {q(effort)} --setting-sources user --add-dir {q(review_root)} --disallowedTools Edit Write MultiEdit NotebookEdit {q('Bash(git push*)')} {q('Bash(git commit*)')} {q('Bash(git rebase*)')} {q('Bash(git reset*)')} {q('Bash(gh pr merge*)')}{cont}"
+elif engine == "astra":
+    tail = " resume --last" if resume == "1" else ""
+    cfg_eff = 'model_reasoning_effort="' + effort + '"'
+    cmd = f"exec codex --no-daemon --sandbox read-only --ask-for-approval on-request -m {q(model)} -c {q(cfg_eff)} -c agents.enabled=false{tail}"
+else:
+    cmd = f"exec grok --sandbox read-only --no-subagents --no-auto-update -m {q(model)} --effort {q(effort)}"
+
+launch_sh = os.path.join(review_root, "launch.sh")
+with open(launch_sh, "w", encoding="utf-8") as f:
+    f.write("#!/usr/bin/env bash\nset -euo pipefail\n[ -f \"$HOME/.profile\" ] && . \"$HOME/.profile\" >/dev/null 2>&1 || true\nexport PATH=\"$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/bin:$PATH\"\nunset GAUNTLET_GUARD GAUNTLET_STOP_HOOK\nexport ORG_GRADLE_PROJECT_publicRepositories=true PYTHONDONTWRITEBYTECODE=1\n" + f"cd {q(head_dir)}\n{cmd}\n")
+os.chmod(launch_sh, 0o700)
+
+print(json.dumps({"owner_repo": owner_repo, "pr_num": pr_num, "title": title, "engine": engine, "model": model, "effort": effort, "resume": resume, "head_sha": head_sha[:12], "merge_base": merge_base[:12], "review_root": review_root, "launch_sh": launch_sh, "prompt": prompt}, ensure_ascii=False))
+'''
+
+
+def ensure_vm_running():
+    r = subprocess.run(["limactl", "list", "--json"], capture_output=True, text=True)
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        obj = json.loads(line)
+        for it in (obj if isinstance(obj, list) else [obj]):
+            if isinstance(it, dict) and it.get("name") == VM_NAME and it.get("status") == "Running":
+                return
+    sys.stderr.write(f"Ошибка: VM '{VM_NAME}' не запущена. Сначала выполните: agy-vm start\n")
+    raise SystemExit(1)
+
+
+def run_guest(mode, *extra, capture=True):
+    cmd = ["limactl", "shell", "--workdir", "/", VM_NAME, "sudo", "-u", EXEC_USER, "-H", "python3", "-", mode, *extra]
+    return subprocess.run(cmd, input=GUEST_SCRIPT, text=True, capture_output=capture)
+
+
+def pbcopy(text):
+    subprocess.run(["pbcopy"], input=text, text=True, check=True)
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(USAGE)
+        return
+    mode, engine, resume, pos = "run", "", "0", []
+    for a in argv:
+        if a in ("-h", "--help", "help"):
+            print(USAGE)
+            return
+        elif a == "--fable":
+            engine = "fable"
+        elif a in ("--opus", "--claude"):
+            engine = "opus"
+        elif a in ("--astra", "--codex"):
+            engine = "astra"
+        elif a == "--grok":
+            engine = "grok"
+        elif a in ("-c", "--continue"):
+            resume = "1"
+        elif a in ("--copy", "copy") and mode == "run" and not pos:
+            mode = "copy"
+        elif a in ("--list", "--status", "list") and mode == "run" and not pos:
+            mode = "list"
+        elif a in ("--clean", "clean") and mode == "run" and not pos:
+            mode = "clean"
+        elif a == "fable" and not engine and mode == "run":
+            engine = "fable"
+        elif a in ("opus", "claude") and not engine and mode == "run":
+            engine = "opus"
+        elif a in ("astra", "codex") and not engine and mode == "run":
+            engine = "astra"
+        elif a == "grok" and not engine and mode == "run":
+            engine = "grok"
+        else:
+            pos.append(a)
+
+    ensure_vm_running()
+    if mode in ("list", "clean"):
+        r = run_guest(mode, capture=False)
+        raise SystemExit(r.returncode)
+
+    if mode == "copy":
+        target = engine or (pos.pop(0) if pos else "")
+        pr_f = pos[0].lstrip("#") if pos else ""
+        alias = {"fable": "fable", "opus": "opus", "claude": "opus", "astra": "astra", "codex": "astra", "both": "all", "all": "all"}.get(target)
+        if not alias:
+            sys.stderr.write("Укажите источник для --copy: fable, opus, astra или all (например: agy-vm review --copy all 18)\n")
+            raise SystemExit(1)
+        r = run_guest("copy", alias, pr_f, capture=True)
+        if r.stderr:
+            sys.stderr.write(r.stderr)
+        if r.returncode != 0:
+            raise SystemExit(r.returncode)
+        pbcopy(r.stdout)
+        sys.stderr.write(f"Скопировано в буфер обмена Mac: {len(r.stdout.splitlines())} строк ({len(r.stdout.encode('utf-8'))} байт).\n")
+        return
+
+    if not engine:
+        sys.stderr.write("Ошибка: укажите движок ревью (--fable, --opus, --astra или --grok).\n" + USAGE + "\n")
+        raise SystemExit(1)
+
+    r = run_guest("run", engine, resume, DEFAULT_REPO, *pos, capture=True)
+    if r.returncode != 0:
+        sys.stderr.write(r.stderr or "Ошибка подготовки ревью.\n")
+        raise SystemExit(r.returncode)
+    d = json.loads(r.stdout)
+    if d["resume"] == "0":
+        pbcopy(d["prompt"])
+    sys.stderr.write(
+        f"=== Ревью PR #{d['pr_num']} ({d['owner_repo']}) ===\n"
+        f"Заголовок:   {d['title']}\n"
+        f"Движок:      {d['engine']} (модель: {d['model']}, effort: {d['effort']}, read-only)\n"
+        f"Голова PR:   {d['head_sha']}  -> {d['review_root']}/head\n"
+        f"База (base): {d['merge_base']}  -> {d['review_root']}/base\n"
+        + ("Режим:       продолжение существующей сессии (-c)\n" if d["resume"] == "1"
+           else "Промпт ревью скопирован в буфер обмена Mac — в открывшемся окне нажмите Cmd+V и Enter.\n")
+    )
+    sys.stderr.flush()
+    os.execvp("limactl", ["limactl", "shell", "--workdir", "/", VM_NAME, "sudo", "-u", EXEC_USER, "-H", "bash", "-l", d["launch_sh"]])
+
+
+if __name__ == "__main__":
+    main()

@@ -8,10 +8,16 @@ REPO_ROOT="${SCRIPT_DIR:h}"
 if [ -f "${HOME}/.config/agy-vm/config" ]; then
   source "${HOME}/.config/agy-vm/config"
 fi
-VM_NAME="${AGY_VM_NAME:-agy-gauntlet}"
+export AGY_VM_NAME="${AGY_VM_NAME:-agy-gauntlet}"
+export AGY_DEFAULT_REPO="${AGY_DEFAULT_REPO:-}"
+if [[ "${1:-}" == "review" ]]; then
+  shift
+  exec "${SCRIPT_DIR}/agy-vm-review" "$@"
+fi
+VM_NAME="${AGY_VM_NAME}"
 VM_YAML="${AGY_VM_YAML:-${REPO_ROOT}/agy-gauntlet.lima.yaml}"
 DEFAULT_OWNER="${AGY_DEFAULT_OWNER:-}"
-DEFAULT_REPO="${AGY_DEFAULT_REPO:-}"
+DEFAULT_REPO="${AGY_DEFAULT_REPO}"
 
 # Resolve default repo: AGY_DEFAULT_REPO -> single initialized project in VM -> helpful error
 resolve_default_repo() {
@@ -1316,6 +1322,7 @@ usage() {
   agy-vm claude-exec [repo] <id> [branch] [effort] [model]      Создать/открыть worktree шага на Claude Code (opus, high)
   agy-vm codex-coord [repo] [model] [effort] [-c | -r <id>]     Войти в tmux-сессию координатора на Codex (gpt-6.2-astra, high)
   agy-vm codex-exec [repo] <step> [branch] [effort] [model]     Создать/открыть worktree шага на Codex (gpt-6.2-sol, high)
+  agy-vm review --<fable|opus|astra|grok> [owner/]repo <PR>     Независимое read-only ревью PR в изолированном worktree (--copy/--list/--clean)
   agy-vm trust [repo]                                           Обновить trustedWorkspaces (agy) и точечное доверие ~/.codex/config.toml
   agy-vm shell [coord|exec|admin]                               Открыть интерактивный bash внутри VM
 EOF

@@ -94,6 +94,7 @@ agy-vm claude-coord [repo] [model] [effort]       # сессия координ�
 agy-vm claude-exec [repo] <id> [branch] [effort]  # сессия исполнителя в step-<id> на Claude Code (по умолч. opus, high)
 agy-vm codex-coord [repo] [model] [effort] [-c|-r <id>]          # координатор на Codex (gpt-6.2-astra, high; или agy-vm coord --codex ...)
 agy-vm codex-exec [repo] <step> [branch] [effort] [model] [-c|-r <id>] # исполнитель на Codex (gpt-6.2-sol, high; или agy-vm step --codex ...)
+agy-vm review --<fable|opus|astra|grok> [owner/]repo <PR>        # независимое read-only ревью PR в изолированном worktree (--copy/--list/--clean)
 agy-vm trust [repo]                               # обновить trustedWorkspaces (agy) и точечное доверие в ~/.codex/config.toml
 agy-vm shell coord                                # интерактивный bash под agy-coord
 agy-vm shell exec                                 # интерактивный bash под agy-exec
