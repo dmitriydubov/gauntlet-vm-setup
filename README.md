@@ -5,9 +5,9 @@
 ## 1. Архитектура и иерархия каталогов
 
 * **VM:** `agy-gauntlet` (Lima `vmType: vz`, Ubuntu 24.04 LTS ARM64, `12 vCPU / 14 GiB RAM / 120 GiB ext4`, `mounts: []` — домашний каталог Mac не монтируется).
-* **Модель разрешений:**
-  * На хостовом Mac (`scripts/generate-settings.py --host-mac`): `"toolPermission": "request-review"` и белый список доменов документации.
-  * Внутри VM (`agy-coord`, `agy-exec`): `"toolPermission": "always-proceed"`, `"agentMode": "accept-edits"`, полный список `permissions.deny` (защита набора `gauntlet/` и деструктивных `git`/`gh`) и расширенный allowlist штатных утилит в `~/.claude/settings.json`.
+* **Модель разрешений и защита от 60s EOF:**
+  * На хостовом Mac (`./bootstrap-mac.sh`): `"toolPermission": "request-review"` + 86 доменов документации (`--host-mac`), глобальный `~/.gemini/GEMINI.md` (лимит `<= 80` строк на вызов `write_to_file` / `replace_file_content`) и постоянный `LaunchDaemon` `/Library/LaunchDaemons/com.local.tcpkeepalive.plist` (`keepidle=25000`, `keepintvl=10000`).
+  * Внутри VM (`agy-coord`, `agy-exec`): `"toolPermission": "always-proceed"`, `"agentMode": "accept-edits"`, полный список `permissions.deny` (защита набора `gauntlet/` и деструктивных `git`/`gh`), глобальный `~/.gemini/GEMINI.md` (`<= 80` строк на вызов), расширенный allowlist штатных утилит в `~/.claude/settings.json` и `/etc/sysctl.d/99-gauntlet.conf` (TCP keepalive 25s/10s).
 * **Контуры внутри VM** (`chmod 0700`, без `sudo`, раздельные `~/.gemini`, `~/.gradle`, `~/.config/gauntlet/host.properties`, `gnome-keyring`):
   * **`agy-coord` (координатор серий):**
     * `/home/agy-coord/projects/<repo>/coordinator` — клон основной ветки

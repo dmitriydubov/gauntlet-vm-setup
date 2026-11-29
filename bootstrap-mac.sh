@@ -1,27 +1,31 @@
 #!/usr/bin/env bash
 # Idempotent bootstrap script for a new Apple Silicon Mac:
 #   1) Checks limactl and agy on macOS
-#   2) Configures ~/.gemini/antigravity-cli/settings.json on host Mac (--host-mac, request-review + .bak)
-#   3) Installs symlink ~/vm-setup/bin/agy-vm -> ~/.local/bin/agy-vm
-#   4) Creates/starts Lima VM agy-gauntlet (if absent) and runs system/image/user provisioning
-#   5) Prints manual authorization and project initialization checklist
+#   2) Configures host Mac ~/.gemini/antigravity-cli/settings.json (--host-mac + .bak) & ~/.gemini/GEMINI.md
+#   3) Installs persistent /Library/LaunchDaemons/com.local.tcpkeepalive.plist & applies sysctl
+#   4) Installs symlink ~/vm-setup/bin/agy-vm -> ~/.local/bin/agy-vm
+#   5) Creates/starts Lima VM agy-gauntlet (if absent) and runs system/image/user provisioning
+#   6) Prints manual authorization and project initialization checklist
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VM_NAME="${AGY_VM_NAME:-agy-gauntlet}"
 VM_YAML="${AGY_VM_YAML:-${SCRIPT_DIR}/agy-gauntlet.lima.yaml}"
 HOST_ONLY="false"
+SKIP_KEEPALIVE="false"
 
 for arg in "$@"; do
   case "$arg" in
-    --host-only) HOST_ONLY="true" ;;
+    --host-only)      HOST_ONLY="true" ;;
+    --skip-keepalive) SKIP_KEEPALIVE="true" ;;
     -h|--help)
       cat <<'EOF'
-Usage: ./bootstrap-mac.sh [--host-only]
+Usage: ./bootstrap-mac.sh [--host-only] [--skip-keepalive]
 
 Options:
-  --host-only   Configure host Mac settings and ~/.local/bin/agy-vm symlink only
-                (skip creating/provisioning the Lima VM).
+  --host-only       Configure host Mac settings, GEMINI.md, keepalive & symlink only
+                    (skip creating/provisioning the Lima VM).
+  --skip-keepalive  Skip installing /Library/LaunchDaemons/com.local.tcpkeepalive.plist.
 EOF
       exit 0
       ;;
@@ -32,7 +36,7 @@ EOF
   esac
 done
 
-echo "==> [1/6] Checking macOS prerequisites (limactl, agy, python3)"
+echo "==> [1/7] Checking macOS prerequisites (limactl, agy, python3)"
 if [ "$(uname -s)" != "Darwin" ]; then
   echo "WARNING: This script is designed for macOS (Apple Silicon)." >&2
 elif [ "$(uname -m)" != "arm64" ]; then
@@ -65,11 +69,82 @@ else
 fi
 
 echo ""
-echo "==> [2/6] Configuring host Mac ~/.gemini/antigravity-cli/settings.json (--host-mac)"
+echo "==> [2/7] Configuring host Mac ~/.gemini/antigravity-cli/settings.json & ~/.gemini/GEMINI.md"
 python3 "${SCRIPT_DIR}/scripts/generate-settings.py" --host-mac
 
+mkdir -p "$HOME/.gemini"
+chmod 0700 "$HOME/.gemini"
+HOST_GEMINI_MD="$HOME/.gemini/GEMINI.md"
+GEMINI_RULE_MARKER="# Глобальные технические ограничения стриминга Antigravity CLI"
+if [ ! -f "$HOST_GEMINI_MD" ] || ! grep -Fq "$GEMINI_RULE_MARKER" "$HOST_GEMINI_MD" 2>/dev/null; then
+  if [ -f "$HOST_GEMINI_MD" ] && [ ! -f "${HOST_GEMINI_MD}.bak" ]; then
+    cp -p "$HOST_GEMINI_MD" "${HOST_GEMINI_MD}.bak"
+    chmod 0600 "${HOST_GEMINI_MD}.bak"
+  fi
+  [ -s "$HOST_GEMINI_MD" ] && printf '\n' >> "$HOST_GEMINI_MD"
+  cat <<'EOF' >> "$HOST_GEMINI_MD"
+# Глобальные технические ограничения стриминга Antigravity CLI
+- Шлюз CloudCode разрывает соединение (unexpected EOF), если генерация одного вызова инструмента занимает больше 60 секунд без отправки токенов.
+- НИКОГДА не передавай больше 80 строк текста за один вызов write_to_file или replace_file_content.
+- При создании нового крупного файла (>80 строк) сначала создай базовый каркас до 80 строк через write_to_file, затем дописывай остальные разделы последовательными вызовами replace_file_content по 60-80 строк.
+- При вычитке или редактировании длинных файлов всегда разбивай правки на несколько коротких вызовов replace_file_content (до 70-80 строк каждый).
+EOF
+  echo "  Updated: ${HOST_GEMINI_MD} (<= 80 lines per tool call rule)"
+else
+  echo "  Already configured: ${HOST_GEMINI_MD}"
+fi
+chmod 0600 "$HOST_GEMINI_MD"
+
 echo ""
-echo "==> [3/6] Installing symlink ${SCRIPT_DIR}/bin/agy-vm -> ~/.local/bin/agy-vm"
+echo "==> [3/7] Configuring persistent macOS TCP keepalive LaunchDaemon (25s idle / 10s interval)"
+if [ "$SKIP_KEEPALIVE" = "true" ]; then
+  echo "  Skipped (--skip-keepalive)."
+elif [ "$(uname -s)" != "Darwin" ]; then
+  echo "  Skipped (non-macOS host)."
+else
+  PLIST_PATH="/Library/LaunchDaemons/com.local.tcpkeepalive.plist"
+  PLIST_TMP="$(mktemp /tmp/com.local.tcpkeepalive.XXXXXX.plist)"
+  cat <<'EOF' > "$PLIST_TMP"
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.local.tcpkeepalive</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/sbin/sysctl</string>
+    <string>-w</string>
+    <string>net.inet.tcp.keepidle=25000</string>
+    <string>net.inet.tcp.keepintvl=10000</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+EOF
+  if [ ! -f "$PLIST_PATH" ] || ! cmp -s "$PLIST_TMP" "$PLIST_PATH"; then
+    echo "  Installing ${PLIST_PATH} (requires sudo)..."
+    sudo install -o root -g wheel -m 0644 "$PLIST_TMP" "$PLIST_PATH"
+    sudo launchctl bootout system/com.local.tcpkeepalive 2>/dev/null || true
+    sudo launchctl bootstrap system "$PLIST_PATH"
+  else
+    echo "  Already installed: ${PLIST_PATH}"
+  fi
+  rm -f "$PLIST_TMP"
+
+  CUR_IDLE="$(sysctl -n net.inet.tcp.keepidle 2>/dev/null || echo 0)"
+  CUR_INTVL="$(sysctl -n net.inet.tcp.keepintvl 2>/dev/null || echo 0)"
+  if [ "$CUR_IDLE" != "25000" ] || [ "$CUR_INTVL" != "10000" ]; then
+    echo "  Applying sysctl net.inet.tcp.keepidle=25000 net.inet.tcp.keepintvl=10000 (requires sudo)..."
+    sudo sysctl -w net.inet.tcp.keepidle=25000 net.inet.tcp.keepintvl=10000
+  else
+    echo "  Active sysctl: net.inet.tcp.keepidle=${CUR_IDLE}, net.inet.tcp.keepintvl=${CUR_INTVL}"
+  fi
+fi
+
+echo ""
+echo "==> [4/7] Installing symlink ${SCRIPT_DIR}/bin/agy-vm -> ~/.local/bin/agy-vm"
 chmod +x \
   "${SCRIPT_DIR}/bin/agy-vm" \
   "${SCRIPT_DIR}/scripts/provision-system.sh" \
@@ -93,7 +168,7 @@ if [ "$HOST_ONLY" = "true" ]; then
 fi
 
 echo ""
-echo "==> [4/6] Ensuring Lima VM '${VM_NAME}' exists and is running"
+echo "==> [5/7] Ensuring Lima VM '${VM_NAME}' exists and is running"
 if [ ! -f "$VM_YAML" ]; then
   echo "ERROR: VM config not found: $VM_YAML" >&2
   exit 1
@@ -116,14 +191,14 @@ else
 fi
 
 echo ""
-echo "==> [5/6] Syncing provisioning scripts to /usr/local/share/agy-setup inside '${VM_NAME}'"
+echo "==> [6/7] Syncing provisioning scripts to /usr/local/share/agy-setup inside '${VM_NAME}'"
 COPYFILE_DISABLE=1 tar -C "${SCRIPT_DIR}/scripts" -cf - \
   provision-system.sh preload-images.sh setup-user.sh generate-settings.py \
   | limactl shell --workdir / "$VM_NAME" sudo bash -lc \
     'mkdir -p /usr/local/share/agy-setup && tar -C /usr/local/share/agy-setup -xf - && chown root:root /usr/local/share/agy-setup/* && chmod 0755 /usr/local/share/agy-setup/*'
 
 echo ""
-echo "==> [6/6] Running idempotent VM provisioning (system, Testcontainers images, users)"
+echo "==> [7/7] Running idempotent VM provisioning (system, Testcontainers images, users)"
 limactl shell --workdir / "$VM_NAME" sudo /usr/local/share/agy-setup/provision-system.sh
 limactl shell --workdir / "$VM_NAME" sudo /usr/local/share/agy-setup/preload-images.sh
 limactl shell --workdir / "$VM_NAME" sudo -iu agy-coord /usr/local/share/agy-setup/setup-user.sh coord
@@ -152,9 +227,7 @@ Bootstrap complete! Manual authorization & project setup checklist:
     export AGY_DEFAULT_OWNER="<owner>"
     export AGY_DEFAULT_REPO="<repo>")
 
-4. Verify VM & CLI status:
+4. Verify VM, CLI & TCP keepalive status:
    agy-vm status
-
-5. (Optional, recommended when using VPN) Prevent 60s idle EOF drops on macOS:
-   sudo sysctl -w net.inet.tcp.keepidle=25000 net.inet.tcp.keepintvl=10000
+   sysctl net.inet.tcp.keepidle net.inet.tcp.keepintvl
 CHECKLIST

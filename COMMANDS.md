@@ -199,6 +199,6 @@ agy-vm shell admin                                          # сервисный
 
 > [!NOTE]
 > **Профилактика `Model unavailable` (`unexpected EOF` на 60s) при работе через VPN:**
-> 1. Внутри VM `net.ipv4.tcp_keepalive_time=25` уже прописан постоянно в `/etc/sysctl.d/99-gauntlet.conf`. На самом Mac после перезагрузки полезно выполнять:
->    `sudo sysctl -w net.inet.tcp.keepidle=25000 net.inet.tcp.keepintvl=10000`
-> 2. Не копите 200+ шагов в одной сессии без `/compact` (для исполнителя шага это выполняется само собой — каждый шаг открывается в свежей пустой сессии `agy-vm step`).
+> 1. Внутри VM `net.ipv4.tcp_keepalive_time=25` прописан постоянно в `/etc/sysctl.d/99-gauntlet.conf`, а на Mac `./bootstrap-mac.sh` ставит постоянный `/Library/LaunchDaemons/com.local.tcpkeepalive.plist` (`keepidle=25000`, `keepintvl=10000`). Проверить: `sysctl net.inet.tcp.keepidle net.inet.tcp.keepintvl`.
+> 2. Глобальный `~/.gemini/GEMINI.md` (на Mac и в обоих контурах VM) ограничивает вызовы `write_to_file` / `replace_file_content` до 80 строк.
+> 3. Не копите 200+ шагов в одной сессии без `/compact` (для исполнителя шага это выполняется само собой — каждый шаг открывается в свежей пустой сессии `agy-vm step`).

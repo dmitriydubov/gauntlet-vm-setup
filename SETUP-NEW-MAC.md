@@ -68,16 +68,16 @@ cd ~/vm-setup
 
 Скрипт безопасно (и повторно запускаемо без разрушения существующей VM) выполнит:
 1. Проверит наличие `limactl`, `python3` и `agy` на Mac.
-2. Настроит `~/.gemini/antigravity-cli/settings.json` на самом Mac через `scripts/generate-settings.py --host-mac`:
-   - сохранит резервную копию существующего файла (`.bak`, права `0600`);
-   - выставит `"toolPermission": "request-review"` (защитный режим на хостовом Mac);
-   - добавит белый список из 86 доменов документации (`read_url(...)`), не стирая ваши существующие правила.
-3. Создаст симлинк `~/vm-setup/bin/agy-vm -> ~/.local/bin/agy-vm`.
-4. Создаст и запустит VM `agy-gauntlet` из `agy-gauntlet.lima.yaml` (`mounts: []`, `hostLoopback: false`, `forwardAgent: false` — полная изоляция от диска и сети Mac).
-5. Передаст скрипты провижининга в `/usr/local/share/agy-setup` внутри VM и выполнит:
+2. Настроит хостовый Mac:
+   - `~/.gemini/antigravity-cli/settings.json` через `scripts/generate-settings.py --host-mac` (`.bak`-копия `0600`, `"toolPermission": "request-review"`, 86 доменов документации без удаления существующих правил);
+   - глобальный `~/.gemini/GEMINI.md` с анти-таймаут правилом 60s (лимит `<= 80` строк за один вызов `write_to_file` / `replace_file_content`, поэтапное дописывание крупных файлов кусками по 60–80 строк).
+3. Установит постоянный `/Library/LaunchDaemons/com.local.tcpkeepalive.plist` (`net.inet.tcp.keepidle=25000`, `net.inet.tcp.keepintvl=10000`) и сразу применит параметры через `sysctl` (флаг `--skip-keepalive` позволяет пропустить этот шаг).
+4. Создаст симлинк `~/vm-setup/bin/agy-vm -> ~/.local/bin/agy-vm`.
+5. Создаст и запустит VM `agy-gauntlet` из `agy-gauntlet.lima.yaml` (`mounts: []`, `hostLoopback: false`, `forwardAgent: false` — полная изоляция от диска и сети Mac).
+6. Передаст скрипты провижининга в `/usr/local/share/agy-setup` внутри VM и выполнит:
    - `provision-system.sh`: `sysctl` (включая TCP keepalive и `inotify`), OpenJDK 21 + 25, Node.js 22 LTS + Corepack, Docker Engine (`CgroupDriver=systemd`), `gh`, `bubblewrap`, `ripgrep`, `poppler-utils`, `tmux`, `gnome-keyring`, `@xai-official/grok`, `@openai/codex`, изолированных пользователей без `sudo` (`agy-coord`, `agy-exec`, `chmod 0700`) и утилиты `/usr/local/bin/agy-{unlock-keyring,trust,as,card-check}`;
    - `preload-images.sh`: предзагрузка Docker-образов Testcontainers (`postgres`, `rabbitmq`, `ryuk`, `minio`) + проверка `docker pause/unpause` и запуска RabbitMQ на ARM64;
-   - `setup-user.sh coord` и `setup-user.sh exec`: установка нативных `agy` и `claude`, генерация конфигов (`"toolPermission": "always-proceed"`, `"agentMode": "accept-edits"`, полный список `permissions.deny` для защиты набора `gauntlet/` и деструктивных команд `git`/`gh`, расширенный allowlist штатных утилит в `~/.claude/settings.json`).
+   - `setup-user.sh coord` и `setup-user.sh exec`: установка нативных `agy` и `claude`, генерация конфигов (`"toolPermission": "always-proceed"`, `"agentMode": "accept-edits"`, полный список `permissions.deny`, расширенный allowlist штатных утилит в `~/.claude/settings.json`) и запись глобального `~/.gemini/GEMINI.md` (`<= 80` строк за вызов) в обоих контурах.
 
 > Если нужно обновить только настройки хостового Mac и симлинк без провижининга VM:
 > ```zsh
@@ -129,50 +129,52 @@ agy-vm status
 
 ---
 
-## 6. Настройка TCP keepalive для стабильной работы через VPN
+## 6. Глобальная защита от 60s EOF (`~/.gemini/GEMINI.md` + TCP keepalive)
 
-Многие VPN-туннели и корпоративные NAT сбрасывают «тихие» TCP-соединения ровно через 60 секунд бездействия (во время длинного рассуждения модели это проявляется как `Model unavailable` / `unexpected EOF`).
+Шлюз CloudCode и многие VPN-туннели/NAT обрывают соединение (`Model unavailable` / `unexpected EOF`), если в течение 60 секунд нет сетевой активности или модель слишком долго генерирует один гигантский вызов инструмента без отправки токенов. Защита настроена на двух уровнях автоматически скриптами `./bootstrap-mac.sh` и `scripts/setup-user.sh`:
 
-1. **Внутри VM** параметры уже прописаны постоянно в `/etc/sysctl.d/99-gauntlet.conf`:
+### 6.1. Глобальное правило `~/.gemini/GEMINI.md` (Mac + оба контура VM)
+На хостовом Mac (`./bootstrap-mac.sh`) и внутри VM у `agy-coord` / `agy-exec` (`scripts/setup-user.sh`) записывается `~/.gemini/GEMINI.md` (права `0600`) с лимитом `<= 80` строк на один вызов `write_to_file` / `replace_file_content` и поэтапным дописыванием крупных файлов кусками по 60–80 строк.
+
+### 6.2. Постоянный TCP keepalive (VM + macOS `LaunchDaemon`)
+1. **Внутри VM** параметры прописаны постоянно в `/etc/sysctl.d/99-gauntlet.conf`:
    ```ini
    net.ipv4.tcp_keepalive_time = 25
    net.ipv4.tcp_keepalive_intvl = 10
    net.ipv4.tcp_keepalive_probes = 3
    ```
-2. **На самом Mac (хост):**
-   - Быстрое применение до перезагрузки:
-     ```zsh
-     sudo sysctl -w net.inet.tcp.keepidle=25000 net.inet.tcp.keepintvl=10000
-     ```
-   - *(Опционально)* Постоянное применение после каждой перезагрузки macOS через `LaunchDaemon`:
-     ```zsh
-     sudo tee /Library/LaunchDaemons/local.tcp-keepalive.plist >/dev/null <<'EOF'
-     <?xml version="1.0" encoding="UTF-8"?>
-     <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-     <plist version="1.0">
-     <dict>
-       <key>Label</key>
-       <string>local.tcp-keepalive</string>
-       <key>ProgramArguments</key>
-       <array>
-         <string>/usr/sbin/sysctl</string>
-         <string>-w</string>
-         <string>net.inet.tcp.keepidle=25000</string>
-         <string>net.inet.tcp.keepintvl=10000</string>
-       </array>
-       <key>RunAtLoad</key>
-       <true/>
-     </dict>
-     </plist>
-     EOF
-     sudo chown root:wheel /Library/LaunchDaemons/local.tcp-keepalive.plist
-     sudo chmod 0644 /Library/LaunchDaemons/local.tcp-keepalive.plist
-     sudo launchctl bootstrap system /Library/LaunchDaemons/local.tcp-keepalive.plist
-     ```
-   - Проверка текущих значений на Mac:
-     ```zsh
-     sysctl net.inet.tcp.keepidle net.inet.tcp.keepintvl
-     ```
+2. **На самом Mac (хост)** `./bootstrap-mac.sh` автоматически устанавливает постоянный `/Library/LaunchDaemons/com.local.tcpkeepalive.plist` (переживает перезагрузки macOS) и сразу применяет значения через `sysctl`. Если нужно проверить или поставить вручную:
+   ```zsh
+   # Проверка текущих значений (ожидается 25000 и 10000):
+   sysctl net.inet.tcp.keepidle net.inet.tcp.keepintvl
+
+   # Разовое ручное применение:
+   sudo sysctl -w net.inet.tcp.keepidle=25000 net.inet.tcp.keepintvl=10000
+
+   # Ручная установка LaunchDaemon (если запускали ./bootstrap-mac.sh --skip-keepalive):
+   sudo tee /Library/LaunchDaemons/com.local.tcpkeepalive.plist >/dev/null <<'EOF'
+   <?xml version="1.0" encoding="UTF-8"?>
+   <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+   <plist version="1.0">
+   <dict>
+     <key>Label</key>
+     <string>com.local.tcpkeepalive</string>
+     <key>ProgramArguments</key>
+     <array>
+       <string>/usr/sbin/sysctl</string>
+       <string>-w</string>
+       <string>net.inet.tcp.keepidle=25000</string>
+       <string>net.inet.tcp.keepintvl=10000</string>
+     </array>
+     <key>RunAtLoad</key>
+     <true/>
+   </dict>
+   </plist>
+   EOF
+   sudo chown root:wheel /Library/LaunchDaemons/com.local.tcpkeepalive.plist
+   sudo chmod 0644 /Library/LaunchDaemons/com.local.tcpkeepalive.plist
+   sudo launchctl bootstrap system /Library/LaunchDaemons/com.local.tcpkeepalive.plist
+   ```
 
 ---
 

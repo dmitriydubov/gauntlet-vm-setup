@@ -117,9 +117,25 @@ EOF
 /usr/local/bin/agy-unlock-keyring
 
 echo "==> [${USER_NAME}] Generating user configs (~/.gemini, ~/.claude, ~/.grok, ~/.codex)"
-mkdir -p "$HOME/.codex"
-chmod 0700 "$HOME/.codex"
+mkdir -p "$HOME/.codex" "$HOME/.gemini"
+chmod 0700 "$HOME/.codex" "$HOME/.gemini"
 python3 /usr/local/share/agy-setup/generate-settings.py "$ROLE"
+
+# Global anti-60s streaming EOF rule for Antigravity CLI (~/.gemini/GEMINI.md)
+GEMINI_MD="$HOME/.gemini/GEMINI.md"
+GEMINI_RULE_MARKER="# Глобальные технические ограничения стриминга Antigravity CLI"
+if [ ! -f "$GEMINI_MD" ] || ! grep -Fq "$GEMINI_RULE_MARKER" "$GEMINI_MD" 2>/dev/null; then
+  [ -s "$GEMINI_MD" ] && printf '\n' >> "$GEMINI_MD"
+  cat <<'EOF' >> "$GEMINI_MD"
+# Глобальные технические ограничения стриминга Antigravity CLI
+- Шлюз CloudCode разрывает соединение (unexpected EOF), если генерация одного вызова инструмента занимает больше 60 секунд без отправки токенов.
+- НИКОГДА не передавай больше 80 строк текста за один вызов write_to_file или replace_file_content.
+- При создании нового крупного файла (>80 строк) сначала создай базовый каркас до 80 строк через write_to_file, затем дописывай остальные разделы последовательными вызовами replace_file_content по 60-80 строк.
+- При вычитке или редактировании длинных файлов всегда разбивай правки на несколько коротких вызовов replace_file_content (до 70-80 строк каждый).
+EOF
+fi
+chmod 0600 "$GEMINI_MD"
+
 # Ensure global hooks.json is NOT created so per-project .agents/hooks.json controls Gauntlet
 rm -f "$HOME/.gemini/config/hooks.json" "$HOME/.gemini/antigravity-cli/hooks.json"
 if [ -x /usr/local/bin/agy-trust ]; then
