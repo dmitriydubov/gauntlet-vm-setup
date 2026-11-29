@@ -4,30 +4,33 @@ set -euo pipefail
 
 export DEBIAN_FRONTEND=noninteractive
 
-echo "==> [1/7] Configuring /etc/sysctl.d/99-agy.conf and /etc/sysctl.d/99-gauntlet.conf"
+echo "==> [1/7] Configuring /etc/sysctl.d/99-agy.conf and /etc/sysctl.d/99-keepalive.conf"
 cat <<'EOF' > /etc/sysctl.d/99-agy.conf
 fs.inotify.max_user_instances = 1024
 fs.inotify.max_user_watches = 524288
 kernel.apparmor_restrict_unprivileged_userns = 0
 EOF
-cat <<'EOF' > /etc/sysctl.d/99-gauntlet.conf
+rm -f /etc/sysctl.d/99-gauntlet.conf
+cat <<'EOF' > /etc/sysctl.d/99-keepalive.conf
 net.ipv4.tcp_keepalive_time = 25
 net.ipv4.tcp_keepalive_intvl = 10
-net.ipv4.tcp_keepalive_probes = 3
-kernel.apparmor_restrict_unprivileged_userns = 0
+net.ipv4.tcp_keepalive_probes = 5
 EOF
 sysctl --system >/dev/null
 sysctl fs.inotify.max_user_instances fs.inotify.max_user_watches kernel.apparmor_restrict_unprivileged_userns \
   net.ipv4.tcp_keepalive_time net.ipv4.tcp_keepalive_intvl net.ipv4.tcp_keepalive_probes
 
-echo "==> [2/7] Installing base system packages, OpenJDK 21 + 25, bubblewrap, poppler-utils, python3, tmux, headless keyring"
+echo "==> [2/7] Installing base system packages, OpenJDK 21 + 25, Playwright Chromium deps, bubblewrap, poppler-utils, python3, tmux, headless keyring"
 apt-get update -qq
 apt-get install -y -qq \
   ca-certificates curl wget gnupg lsb-release apt-transport-https \
   git tmux jq btop bubblewrap ripgrep unzip zip xz-utils tar file procps psmisc lsof \
   openjdk-21-jdk openjdk-25-jdk-headless java-common poppler-utils \
   python3 python3-venv python3-pip python3-secretstorage python3-cryptography python3-gi \
-  dbus-user-session gnome-keyring libsecret-1-0 libsecret-tools
+  dbus-user-session gnome-keyring libsecret-1-0 libsecret-tools \
+  libnspr4 libnss3 libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 libdrm2 libdbus-1-3 \
+  libxkbcommon0 libatspi2.0-0t64 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
+  libgbm1 libcairo2 libpango-1.0-0 libasound2t64 fonts-liberation fonts-noto-color-emoji
 
 update-java-alternatives --set java-1.21.0-openjdk-arm64 || true
 

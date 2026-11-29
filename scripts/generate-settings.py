@@ -320,11 +320,18 @@ def build_claude_deny(home: str) -> list[str]:
         f"{home}/.codex/**",
     ]
     rules: list[str] = []
+    seen: set[str] = set()
     for g in protected_globs:
-        rules.append(f"Edit({g})")
-        rules.append(f"Write({g})")
+        # Claude Code 2.1.332+: Edit(path) covers all write tools; Write(path) emits startup warnings
+        rule = f"Edit({g})"
+        if rule not in seen:
+            seen.add(rule)
+            rules.append(rule)
     for c in DENY_GIT_GH_CMDS:
-        rules.append(f"Bash({c}:*)")
+        rule = f"Bash({c}:*)"
+        if rule not in seen:
+            seen.add(rule)
+            rules.append(rule)
     return rules
 
 

@@ -230,7 +230,7 @@ agy-vm shell admin                                          # сервисный
 > **Постоянная защита от `Model unavailable` (`unexpected EOF` на 60s) и переносимость на другой Mac:**
 > 1. **Глобальное правило чанков (`~/.gemini/GEMINI.md` на Mac и у `agy-coord` / `agy-exec`):** во всех сессиях `agy` автоматически действует лимит `<= 120` строк на один вызов `write_to_file` / `replace_file_content` (запас до 60-секундного серверного таймаута шлюза CloudCode).
 > 2. **Параллелизм строго через `host.properties`, а не `~/.gradle/gradle.properties`:** ключи `gauntlet.gherkinShards` и `gauntlet.pitThreads` удаляются из `~/.gradle/gradle.properties` (иначе при переносе на компьютер с другим объёмом RAM они перебьют авторасчёт и вызовут OOM). Профиль вычисляется автоматически через `gauntlet/hooks/host_sizing.py` в `~/.config/gauntlet/host.properties`.
-> 3. **Постоянный TCP KeepAlive (25 с):** прописан внутри VM (`/etc/sysctl.d/99-gauntlet.conf`) и на самом Mac (`/Library/LaunchDaemons/com.local.tcpkeepalive.plist`, применяется сам после каждой перезагрузки).
+> 3. **Постоянный TCP KeepAlive (25 с):** прописан внутри VM (`/etc/sysctl.d/99-keepalive.conf`, `probes=5`) и на самом Mac (`/Library/LaunchDaemons/com.local.tcpkeepalive.plist`, применяется сам после каждой перезагрузки).
 > 4. **Передача многострочных скриптов в VM:** в установочных скриптах многострочный Python/Bash подаётся только через `stdin` (`sudo -u <user> -H python3 - <<'EOF'`), без `sudo -iu <user> python3 -c '...'`.
 > 5. Если в сверхдлинной сессии (300+ шагов) всё же мелькнул баннер `Model unavailable`, не ждите 9 ретраев и не пишите голое `продолжай`: нажмите **`Esc`**, выполните `/compact` и напишите: `разбивай правки на куски до 80 строк и продолжай`.
 

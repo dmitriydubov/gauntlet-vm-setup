@@ -75,6 +75,59 @@ os.chmod(tmp, 0o600)
 os.replace(tmp, path)
 PY
 
+echo "==> [${USER_NAME}] Ensuring ~/.config/gauntlet/host.properties (dynamic safe profile, 0600)"
+mkdir -p "$HOME/.config/gauntlet"
+chmod 0700 "$HOME/.config/gauntlet"
+python3 - <<'PY'
+import glob, os, subprocess
+
+dst = os.path.expanduser("~/.config/gauntlet/host.properties")
+home = os.path.expanduser("~")
+# Prefer repo gauntlet/hooks/host_sizing.py if any project is already cloned
+sizing_candidates = sorted(
+    glob.glob(os.path.join(home, "projects", "*", "coordinator", "gauntlet", "hooks", "host_sizing.py"))
+    + glob.glob(os.path.join(home, "projects", "*", "main", "gauntlet", "hooks", "host_sizing.py"))
+)
+content = None
+for script in sizing_candidates:
+    proj_dir = os.path.dirname(os.path.dirname(os.path.dirname(script)))
+    r = subprocess.run(
+        ["python3", "-I", script, "--project-dir", proj_dir, "--emit-properties", "--target-layer", "user", "--profile", "safe"],
+        capture_output=True, text=True,
+    )
+    if r.returncode == 0 and r.stdout.strip():
+        content = r.stdout.rstrip() + "\n"
+        break
+
+if content is None and not os.path.exists(dst):
+    cpus = os.cpu_count() or 4
+    mem_gib = 8.0
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    mem_gib = int(line.split()[1]) / (1024.0 * 1024.0)
+                    break
+    except OSError:
+        pass
+    shards = max(1, min(4, int((mem_gib - 3.5) // 3.0), max(1, cpus // 3)))
+    pit_threads = max(2, min(max(2, cpus - 2), max(2, int(mem_gib // 1.3))))
+    content = (
+        f"# Gauntlet local host profile (safe; detected {cpus} CPU / {mem_gib:.1f} GiB)\n"
+        f"gherkin.shards={shards}\n"
+        f"pit.threads={pit_threads}\n"
+    )
+
+if content is not None:
+    tmp = f"{dst}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, dst)
+elif os.path.exists(dst):
+    os.chmod(dst, 0o600)
+PY
+
 # Install agy FIRST so if its installer creates ~/.bash_profile, we hook ~/.bash_profile too!
 mkdir -p "$HOME/projects" "$HOME/.local/bin"
 export PATH="$HOME/.local/bin:$PATH"

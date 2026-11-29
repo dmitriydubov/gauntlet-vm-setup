@@ -301,9 +301,9 @@ cmd_init() {
       cat <<PLAN > \"\$PLAN_DIR/plan.md\"
 # План серии: ${slug}
 
-- Репозиторий: \`${slug}\`
-- Рабочая копия координатора: \`\$COORD_DIR\`
-- Каталог пред-проверки: \`\$PLAN_DIR/precheck\`
+- Репозиторий: \\\`${slug}\\\`
+- Рабочая копия координатора: \\\`\$COORD_DIR\\\`
+- Каталог пред-проверки: \\\`\$PLAN_DIR/precheck\\\`
 PLAN
     fi
 
@@ -346,10 +346,10 @@ GW_EOF
     while IFS= read -r -d '' gw; do
       mod_dir=\"\$(dirname \"\$gw\")\"
       echo \"--> [agy-coord] Прогрев кэша Gradle в \$mod_dir...\"
-      if [ -f \"\$COORD_DIR/gauntlet/gauntlet.gradle\" ] || [ -f \"\$mod_dir/gauntlet/gauntlet.gradle\" ]; then
-        (cd \"\$mod_dir\" && ./gradlew --no-daemon --no-configuration-cache --console=plain -I \"\$INIT_G\" gauntletInfo agyWarmDependencies)
+      if grep -qs gauntlet.gradle \"\$mod_dir/build.gradle\" \"\$mod_dir/build.gradle.kts\"; then
+        (cd \"\$mod_dir\" && ./gradlew --no-daemon --no-configuration-cache --console=plain -I \"\$INIT_G\" gauntletInfo agyWarmDependencies) || true
       else
-        (cd \"\$mod_dir\" && ./gradlew --no-daemon --no-configuration-cache --console=plain -I \"\$INIT_G\" agyWarmDependencies)
+        (cd \"\$mod_dir\" && ./gradlew --no-daemon --no-configuration-cache --console=plain -I \"\$INIT_G\" agyWarmDependencies) || true
       fi
     done < <(find \"\$COORD_DIR\" -maxdepth 2 -name gradlew -type f -print0 | sort -z)
     rm -f \"\$INIT_G\"
@@ -415,10 +415,10 @@ GW_EOF
     while IFS= read -r -d '' gw; do
       mod_dir=\"\$(dirname \"\$gw\")\"
       echo \"--> [agy-exec] Прогрев кэша Gradle в \$mod_dir...\"
-      if [ -f \"\$MAIN_DIR/gauntlet/gauntlet.gradle\" ] || [ -f \"\$mod_dir/gauntlet/gauntlet.gradle\" ]; then
-        (cd \"\$mod_dir\" && ./gradlew --no-daemon --no-configuration-cache --console=plain -I \"\$INIT_G\" gauntletInfo agyWarmDependencies)
+      if grep -qs gauntlet.gradle \"\$mod_dir/build.gradle\" \"\$mod_dir/build.gradle.kts\"; then
+        (cd \"\$mod_dir\" && ./gradlew --no-daemon --no-configuration-cache --console=plain -I \"\$INIT_G\" gauntletInfo agyWarmDependencies) || true
       else
-        (cd \"\$mod_dir\" && ./gradlew --no-daemon --no-configuration-cache --console=plain -I \"\$INIT_G\" agyWarmDependencies)
+        (cd \"\$mod_dir\" && ./gradlew --no-daemon --no-configuration-cache --console=plain -I \"\$INIT_G\" agyWarmDependencies) || true
       fi
     done < <(find \"\$MAIN_DIR\" -maxdepth 2 -name gradlew -type f -print0 | sort -z)
     rm -f \"\$INIT_G\"
@@ -1322,7 +1322,8 @@ usage() {
   agy-vm claude-exec [repo] <id> [branch] [effort] [model]      Создать/открыть worktree шага на Claude Code (opus, high)
   agy-vm codex-coord [repo] [model] [effort] [-c | -r <id>]     Войти в tmux-сессию координатора на Codex (gpt-6.2-astra, high)
   agy-vm codex-exec [repo] <step> [branch] [effort] [model]     Создать/открыть worktree шага на Codex (gpt-6.2-sol, high)
-  agy-vm review --<fable|opus|astra|grok> [owner/]repo <PR>     Независимое read-only ревью PR в изолированном worktree (--copy/--list/--clean)
+  agy-vm review --<fable|opus|astra|grok> [owner/]repo <PR>     Независимое read-only ревью PR в изолированном worktree (-c продолжить)
+  agy-vm review --copy <fable|opus|astra|all> [PR]              Скопировать Markdown-отчёт ревью в буфер Mac (--list / --clean)
   agy-vm trust [repo]                                           Обновить trustedWorkspaces (agy) и точечное доверие ~/.codex/config.toml
   agy-vm shell [coord|exec|admin]                               Открыть интерактивный bash внутри VM
 EOF

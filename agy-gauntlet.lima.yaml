@@ -41,10 +41,10 @@ provision:
     fs.inotify.max_user_watches = 524288
     kernel.apparmor_restrict_unprivileged_userns = 0
     EOF
-    cat <<'EOF' > /etc/sysctl.d/99-gauntlet.conf
+    rm -f /etc/sysctl.d/99-gauntlet.conf
+    cat <<'EOF' > /etc/sysctl.d/99-keepalive.conf
     net.ipv4.tcp_keepalive_time = 25
     net.ipv4.tcp_keepalive_intvl = 10
-    net.ipv4.tcp_keepalive_probes = 3
-    kernel.apparmor_restrict_unprivileged_userns = 0
+    net.ipv4.tcp_keepalive_probes = 5
     EOF
     sysctl --system

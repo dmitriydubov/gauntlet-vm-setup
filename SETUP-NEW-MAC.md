@@ -137,11 +137,11 @@ agy-vm status
 На хостовом Mac (`./bootstrap-mac.sh`) и внутри VM у `agy-coord` / `agy-exec` (`scripts/setup-user.sh`) записывается `~/.gemini/GEMINI.md` (права `0600`) с лимитом `<= 120` строк на один вызов `write_to_file` / `replace_file_content` и поэтапным дописыванием крупных файлов кусками по 60–120 строк.
 
 ### 6.2. Постоянный TCP keepalive (VM + macOS `LaunchDaemon`)
-1. **Внутри VM** параметры прописаны постоянно в `/etc/sysctl.d/99-gauntlet.conf`:
+1. **Внутри VM** параметры прописаны постоянно в `/etc/sysctl.d/99-keepalive.conf`:
    ```ini
    net.ipv4.tcp_keepalive_time = 25
    net.ipv4.tcp_keepalive_intvl = 10
-   net.ipv4.tcp_keepalive_probes = 3
+   net.ipv4.tcp_keepalive_probes = 5
    ```
 2. **На самом Mac (хост)** `./bootstrap-mac.sh` автоматически устанавливает постоянный `/Library/LaunchDaemons/com.local.tcpkeepalive.plist` (переживает перезагрузки macOS) и сразу применяет значения через `sysctl`. Если нужно проверить или поставить вручную:
    ```zsh

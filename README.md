@@ -5,9 +5,10 @@
 ## 1. Архитектура и иерархия каталогов
 
 * **VM:** `agy-gauntlet` (Lima `vmType: vz`, Ubuntu 24.04 LTS ARM64, `12 vCPU / 14 GiB RAM / 120 GiB ext4`, `mounts: []` — домашний каталог Mac не монтируется).
+* **Инструментарий VM:** OpenJDK 21 + OpenJDK 25 (для проектов на Gradle 9.8+), Node.js 22 LTS + Corepack, системные библиотеки Chromium для Playwright, Docker Engine (`CgroupDriver=systemd`), `gh`, `btop`, `bubblewrap`, `ripgrep`, `poppler-utils`, `tmux`.
 * **Модель разрешений и защита от 60s EOF:**
   * На хостовом Mac (`./bootstrap-mac.sh`): `"toolPermission": "request-review"` + 86 доменов документации (`--host-mac`), глобальный `~/.gemini/GEMINI.md` (лимит `<= 120` строк на вызов `write_to_file` / `replace_file_content`) и постоянный `LaunchDaemon` `/Library/LaunchDaemons/com.local.tcpkeepalive.plist` (`keepidle=25000`, `keepintvl=10000`).
-  * Внутри VM (`agy-coord`, `agy-exec`): `"toolPermission": "always-proceed"`, `"agentMode": "accept-edits"`, полный список `permissions.deny` (защита набора `gauntlet/` и деструктивных `git`/`gh`), глобальный `~/.gemini/GEMINI.md` (`<= 120` строк на вызов), расширенный allowlist штатных утилит в `~/.claude/settings.json` и `/etc/sysctl.d/99-gauntlet.conf` (TCP keepalive 25s/10s).
+  * Внутри VM (`agy-coord`, `agy-exec`): `"toolPermission": "always-proceed"`, `"agentMode": "accept-edits"`, полный список `permissions.deny` (в `~/.claude/settings.json` — правила `Edit(...)` без устаревших `Write(...)`), глобальный `~/.gemini/GEMINI.md` (`<= 120` строк на вызов), расширенный allowlist штатных утилит в `~/.claude/settings.json` и `/etc/sysctl.d/99-keepalive.conf` (`time=25`, `intvl=10`, `probes=5`).
 * **Контуры внутри VM** (`chmod 0700`, без `sudo`, раздельные `~/.gemini`, `~/.gradle`, `~/.config/gauntlet/host.properties`, `gnome-keyring`):
   * **`agy-coord` (координатор серий):**
     * `/home/agy-coord/projects/<repo>/coordinator` — клон основной ветки
@@ -33,56 +34,79 @@ agy-vm stats          # снимок CPU/RAM (Mac + VM), PSI, free -h, топ-15
 agy-vm top            # мониторинг CPU / RAM / дисков / процессов внутри VM в реальном времени (btop)
 ```
 
-### Инициализация нового проекта (Gauntlet или обычного Java / Node / TS)
+### Мультипроектная инициализация (Gauntlet, Java 21 / 25, Node / TS / Playwright)
+Одна VM `agy-gauntlet` обслуживает несколько независимых репозиториев одновременно (`rvl-online`, `medius`, `medsi-integration`, `quorum-code` и любые другие). Каждый проект хранится в своих каталогах `/home/agy-coord/projects/<repo>/` и `/home/agy-exec/projects/<repo>/`:
 ```zsh
-agy-vm init <owner>/project-a                # клон в оба контура + host.properties (0600) + промпт координатора + прогрев Gradle
-agy-vm init <owner>/project-b                # второй и последующие проекты (работают параллельно в своих каталогах)
+agy-vm init <owner>/rvl-online           # клон в оба контура + host.properties (0600) + промпт + прогрев Gradle
+agy-vm init <owner>/medius               # мультимодульный проект (подпроекты без gauntlet.gradle пропускают gauntletInfo)
+agy-vm init <owner>/medsi-integration    # Java / интеграционный проект
+agy-vm init <owner>/quorum-code          # проект на JDK 25 / Gradle 9.8+ + Playwright
 ```
-Если в репозитории присутствует `gauntlet/hooks/host_sizing.py`, команда `agy-vm init` автоматически генерирует `~/.config/gauntlet/host.properties` (`--emit-properties --target-layer user --profile safe`, права `0600`) в обоих контурах (`agy-coord` и `agy-exec`).
+Если в репозитории присутствует `gauntlet/hooks/host_sizing.py`, команда `agy-vm init` автоматически генерирует `~/.config/gauntlet/host.properties` (`--emit-properties --target-layer user --profile safe`, права `0600`) в обоих контурах (`agy-coord` и `agy-exec`). Прогрев зависимостей Gradle выполняется нефатально (`|| true`), чтобы вспомогательные модули с закрытыми корпоративными репозиториями не прерывали инициализацию.
 
-> **Проект по умолчанию:** если в VM инициализирован **один** репозиторий, его имя можно не указывать (`agy-vm coord`, `agy-vm step s01 ...`). Если проектов несколько, передавайте `<repo>` первым аргументом или задайте свой проект по умолчанию в `~/.zshrc` / `~/.config/agy-vm/config`:
+> **Проект по умолчанию:** если в VM инициализирован **один** репозиторий, его имя можно не указывать (`agy-vm coord`, `agy-vm step s01 ...`). При работе с несколькими проектами передавайте `<repo>` аргументом (`rvl-online`, `medius`, `medsi-integration`, `quorum-code`) или задайте свой проект по умолчанию в `~/.zshrc` / `~/.config/agy-vm/config`:
 > ```zsh
 > export AGY_DEFAULT_OWNER="<owner>"
-> export AGY_DEFAULT_REPO="project-a"
+> export AGY_DEFAULT_REPO="rvl-online"
 > ```
 
 ### Работа с координатором серии (`agy-coord`, в `tmux` + `--remote-control`)
 ```zsh
-# 1. Скопировать готовый промпт координатора из VM прямо в буфер обмена macOS (Cmd+V):
-agy-vm prompt [repo]                # для Antigravity (например: agy-vm prompt project-a)
-agy-vm prompt --claude [repo]       # стартовый промпт координатора для Claude Code CLI (общий plan.md)
-agy-vm prompt --codex [repo]        # стартовый промпт координатора для Codex CLI (общий plan.md)
+# 1. Скопировать готовый промпт координатора нужного проекта прямо в буфер обмена macOS (Cmd+V):
+agy-vm prompt rvl-online            # для Antigravity (или: agy-vm prompt medius / medsi-integration / quorum-code)
+agy-vm prompt --claude <repo>       # стартовый промпт координатора для Claude Code CLI (общий plan.md)
+agy-vm prompt --codex <repo>        # стартовый промпт координатора для Codex CLI (общий plan.md)
 
 # 2. Открыть или вернуться в tmux-сессию координатора (по умолчанию Gemini 4 Carbon, High):
-agy-vm coord [repo]                 # Gemini 4 Carbon, High (например: agy-vm coord project-a)
-agy-vm coord neon xhigh             # проект по умолчанию на Gemini 4 Neon (XHigh)
-agy-vm coord project-b carbon high  # явный выбор проекта, модели и effort
+agy-vm coord rvl-online             # Gemini 4 Carbon, High
+agy-vm coord medius carbon high     # координатор для medius
+agy-vm coord medsi-integration      # координатор для medsi-integration
+agy-vm coord quorum-code neon xhigh # координатор для quorum-code на Gemini 4 Neon (XHigh)
 
 # Возобновление беседы после перезагрузки VM (если tmux-сессия была закрыта):
-agy-vm coord [repo] -c              # последняя беседа
-agy-vm coord [repo] -r <CONV_ID>    # конкретная беседа по ID
+agy-vm coord <repo> -c              # последняя беседа
+agy-vm coord <repo> -r <CONV_ID>    # конкретная беседа по ID
 ```
 
 ### Открытие и возврат в рабочий шаг исполнителя (`agy-exec`, в `tmux` + `--remote-control`)
 > **Правило пустого старта:** `agy-vm step`, `agy-vm claude-exec` и `agy-vm codex-exec` для любого репозитория **всегда** открывают чистую интерактивную сессию с пустым полем ввода (без передачи промпта аргументом CLI и без `$(cat ...)` — контуры `agy-coord` и `agy-exec` изолированы правами `0700`). Координатор выводит готовый промпт шага целиком одним блоком кода в чат — скопируйте его и вставьте вручную в открывшееся окно исполнителя.
 
 ```zsh
-# Новый шаг в проекте по умолчанию (или единственном проекте VM) — Gemini 4 Neon (High):
-agy-vm step s01 task/s01-feature high
+# Новый шаг в выбранном репозитории — штатный режим (Gemini 4 Neon, High):
+agy-vm step rvl-online k17 task/k17-feature high
+agy-vm step medius m04 task/m04-messaging high
+agy-vm step medsi-integration s01 feat/integration high
+agy-vm step quorum-code q01 feat/ui-flow xhigh      # повышенная сложность — XHigh
 
-# Новый шаг повышенной сложности (транзакции, блокировки, брокер, конкурентность — XHigh):
-agy-vm step s01 task/s01-feature xhigh
-
-# Новый шаг на Gemini 4 Carbon (High):
-agy-vm step s01 task/s01-feature high carbon
-
-# Новый шаг в конкретном репозитории (при работе с несколькими проектами):
-agy-vm step project-b m01 feat/initial-impl high
+# Шаг на Gemini 4 Carbon (High):
+agy-vm step <repo> <id> <branch> high carbon
 
 # Мгновенный возврат в уже открытый шаг (присоединяется к живому tmux или запускает agy -c):
-agy-vm step s01 -c
-agy-vm step project-b m01 -c
-agy-vm step s01 -r <CONVERSATION_ID>
+agy-vm step rvl-online k17 -c
+agy-vm step medius m04 -c
+agy-vm step <repo> <id> -r <CONVERSATION_ID>
+```
+
+### Независимое внешнее ревью PR из VM (`agy-vm review`)
+Подкоманда `agy-vm review` (реализована в [bin/agy-vm-review](bin/agy-vm-review)) выкачивает голову PR и `merge-base` в изолированные read-only `git worktree` внутри `/home/agy-exec/reviews/<engine>-<repo>-pr<N>/{head,base}`, копирует готовый промпт ревью в буфер обмена Mac и открывает чистую read-only сессию (работает для любого `[owner/]repo` даже без предварительного `agy-vm init`):
+
+```zsh
+# Запустить независимое ревью PR (в открывшемся окне: Cmd+V -> Enter):
+agy-vm review --fable [owner/]repo <PR> [effort] [model]   # Claude Fable 5.2 (по умолч. fable, high)
+agy-vm review --opus  [owner/]repo <PR> [effort] [model]   # Claude Opus 5.5  (по умолч. opus, high)
+agy-vm review --astra [owner/]repo <PR> [effort] [model]   # Codex CLI        (по умолч. gpt-6.2-astra, xhigh, read-only)
+agy-vm review --grok  [owner/]repo <PR> [effort] [model]   # Grok CLI         (по умолч. grok-4.7, xhigh, read-only)
+
+# Продолжить существующую сессию ревью (без повторного fetch/сброса контекста):
+agy-vm review --fable [owner/]repo <PR> -c
+agy-vm review --astra [owner/]repo <PR> -c
+
+# Скопировать полный Markdown-отчёт ревью (с таблицами без переносов TUI) в буфер обмена Mac:
+agy-vm review --copy <fable|opus|astra|all> [PR]
+
+# Просмотр и очистка временных копий ревью в VM:
+agy-vm review --list       # список каталогов в ~/reviews, SHA и чистота дерева
+agy-vm review --clean      # удалить ~/reviews и выполнить git worktree prune
 ```
 
 ### Обслуживание рабочих копий, резервные Claude Code, Codex CLI, Grok и shell
