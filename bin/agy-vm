@@ -1201,6 +1201,22 @@ cmd_prompt() {
 }
 
 cmd_coord() {
+  local guard_off="false" _filtered=() _a
+  for _a in "$@"; do
+    if [ "$_a" = "--guard-off" ]; then
+      guard_off="true"
+    else
+      _filtered+=("$_a")
+    fi
+  done
+  if [ "$guard_off" = "true" ]; then
+    for _a in "${_filtered[@]}"; do
+      case "$_a" in
+        --claude|--codex|--grok) _filtered+=("--guard-off"); break ;;
+      esac
+    done
+  fi
+  set -- "${_filtered[@]}"
   if [ "${1:-}" = "--claude" ]; then
     shift; cmd_claude_coord "$@"; return
   elif [ "${1:-}" = "--codex" ]; then
@@ -1254,8 +1270,13 @@ cmd_coord() {
     extra_escaped="${(j: :)${(q)extra_args}}"
   fi
 
+  local guard_env="" guard_note=""
+  if [ "$guard_off" = "true" ]; then
+    guard_env="export GAUNTLET_GUARD=off GAUNTLET_STOP_HOOK=off; "
+    guard_note=" [GAUNTLET_GUARD=off]"
+  fi
   warn_other_contour_heavy_build agy-exec
-  echo "==> Подключение к сессии координатора '${session_name}' (репозиторий: ${repo}, модель: ${model}, effort: ${effort})"
+  echo "==> Подключение к сессии координатора '${session_name}' (репозиторий: ${repo}, модель: ${model}, effort: ${effort})${guard_note}"
   echo "    Подсказка: скопировать стартовый промпт на Mac можно командой: agy-vm prompt ${repo}"
   vm_tty_user agy-coord "
     set -euo pipefail
@@ -1269,16 +1290,28 @@ cmd_coord() {
     mkdir -p \"\$PLAN_DIR/precheck\"
     /usr/local/bin/agy-trust '${repo}' >/dev/null
     if tmux has-session -t '${session_name}' 2>/dev/null; then
+      if [ '${guard_off}' = 'true' ] && ! tmux show-environment -t '${session_name}' GAUNTLET_GUARD 2>/dev/null | grep -q '^GAUNTLET_GUARD=off$'; then
+        echo '[!] Внимание: живая сессия ${session_name} была запущена с guard: on. Закройте её через /exit для перезапуска с --guard-off.' >&2
+      fi
       exec tmux attach-session -t '${session_name}'
     else
       cd \"\$COORD_DIR\"
       exec tmux new-session -s '${session_name}' -c \"\$COORD_DIR\" \
-        \"agy --remote-control --add-dir '\$PLAN_DIR' --model '${model}' --effort '${effort}' ${extra_escaped}\"
+        \"${guard_env}agy --remote-control --add-dir '\$PLAN_DIR' --model '${model}' --effort '${effort}' ${extra_escaped}\"
     fi
   "
 }
 
 cmd_claude_coord() {
+  local guard_off="false" _filtered=() _a
+  for _a in "$@"; do
+    if [ "$_a" = "--guard-off" ]; then
+      guard_off="true"
+    else
+      _filtered+=("$_a")
+    fi
+  done
+  set -- "${_filtered[@]}"
   ensure_vm_running
   local repo="$DEFAULT_REPO"
   local model="opus"
@@ -1316,8 +1349,14 @@ cmd_claude_coord() {
     extra_escaped="${(j: :)${(q)extra_args}}"
   fi
 
+  local guard_env="" guard_note="" guard_tmux_set=""
+  if [ "$guard_off" = "true" ]; then
+    guard_env="GAUNTLET_GUARD=off GAUNTLET_STOP_HOOK=off "
+    guard_note=" [GAUNTLET_GUARD=off]"
+    guard_tmux_set="tmux set-environment -t '${session_name}' GAUNTLET_GUARD off 2>/dev/null || true; tmux set-environment -t '${session_name}' GAUNTLET_STOP_HOOK off 2>/dev/null || true;"
+  fi
   warn_other_contour_heavy_build agy-exec
-  echo "==> Подключение к Claude-сессии координатора '${session_name}' (репозиторий: ${repo}, модель: ${model}, effort: ${effort})"
+  echo "==> Подключение к Claude-сессии координатора '${session_name}' (репозиторий: ${repo}, модель: ${model}, effort: ${effort})${guard_note}"
   echo "    Подсказка: скопировать стартовый промпт на Mac можно командой: agy-vm prompt --claude ${repo}"
   vm_tty_user agy-coord "
     set -euo pipefail
@@ -1331,13 +1370,16 @@ cmd_claude_coord() {
     mkdir -p \"\$PLAN_DIR/precheck\"
     /usr/local/bin/agy-trust '${repo}' >/dev/null
     if tmux has-session -t '${session_name}' 2>/dev/null; then
+      if [ '${guard_off}' = 'true' ] && ! tmux show-environment -t '${session_name}' GAUNTLET_GUARD 2>/dev/null | grep -q '^GAUNTLET_GUARD=off$'; then
+        echo '[!] Внимание: живая сессия ${session_name} была запущена с guard: on. Закройте её через /exit для перезапуска с --guard-off.' >&2
+      fi
       tmux set-environment -t '${session_name}' BASH_DEFAULT_TIMEOUT_MS 600000 2>/dev/null || true
       tmux set-environment -t '${session_name}' BASH_MAX_TIMEOUT_MS 5400000 2>/dev/null || true
       exec tmux attach-session -t '${session_name}'
     else
       cd \"\$COORD_DIR\"
       exec tmux new-session -s '${session_name}' -c \"\$COORD_DIR\" \
-        \"export BASH_DEFAULT_TIMEOUT_MS=600000 BASH_MAX_TIMEOUT_MS=5400000; exec claude --permission-mode acceptEdits --add-dir '\$PLAN_DIR' --model '${model}' --effort '${effort}' ${extra_escaped}\"
+        \"export ${guard_env}BASH_DEFAULT_TIMEOUT_MS=600000 BASH_MAX_TIMEOUT_MS=5400000; ${guard_tmux_set} exec claude --permission-mode acceptEdits --add-dir '\$PLAN_DIR' --model '${model}' --effort '${effort}' ${extra_escaped}\"
     fi
   "
 }
