@@ -27,6 +27,7 @@ containerd:
   user: false
 
 hostResolver:
+  ipv6: false
   hosts:
     host.docker.internal: host.lima.internal
 
@@ -36,15 +37,23 @@ provision:
     #!/bin/bash
     set -eux -o pipefail
     sed -i 's/host.lima.internal.*/host.lima.internal host.docker.internal/' /etc/hosts || true
+    if [ -f /etc/gai.conf ]; then
+      sed -i -E 's/^#\s*(precedence\s+::ffff:0:0\/96\s+100)/\1/' /etc/gai.conf
+    fi
     cat <<'EOF' > /etc/sysctl.d/99-agy.conf
     fs.inotify.max_user_instances = 1024
     fs.inotify.max_user_watches = 524288
     kernel.apparmor_restrict_unprivileged_userns = 0
     EOF
-    rm -f /etc/sysctl.d/99-gauntlet.conf
+    cat <<'EOF' > /etc/sysctl.d/99-gauntlet.conf
+    net.ipv6.conf.all.disable_ipv6 = 1
+    net.ipv6.conf.default.disable_ipv6 = 1
+    net.ipv6.conf.lo.disable_ipv6 = 1
+    EOF
     cat <<'EOF' > /etc/sysctl.d/99-keepalive.conf
     net.ipv4.tcp_keepalive_time = 25
     net.ipv4.tcp_keepalive_intvl = 10
     net.ipv4.tcp_keepalive_probes = 5
     EOF
     sysctl --system
+    sysctl -w net.ipv6.conf.eth0.disable_ipv6=1 || true

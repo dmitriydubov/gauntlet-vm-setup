@@ -50,6 +50,7 @@ agy-vm stop       # корректно погасить VM и освободит
    ```
 3. В открывшемся пустом окне вставьте промпт через `Cmd + V` и нажмите `Enter`.
    Координатор пришлёт статус хуков и разрешений и сообщит, что ждёт первую задачу.
+   > **Если к задаче нужно приложить файлы с Mac (`.pdf`, `.docx`, `.md`, скриншоты, архивы, в том числе с пробелами и кириллицей):** выполните в соседнем окне Mac `agy-vm put [repo] <file...>` (или `agy-vm put --exec [repo] <file...>` для исполнителя) — файлы побайтово запишутся в `/home/<user>/projects/<repo>/inbox/<basename>` (`0644`), а готовые `@/home/...` пути автоматически скопируются в буфер обмена Mac (`Cmd + V`).
 4. Отправьте описание задачи (или номер шага плана). Координатор:
    - подготовит карточку задачи для Jira и (при `subagents.route=ask`) спросит маршрут read-only карточек (`свои`, `codex` или `grok`);
    - после вашего ответа запустит параллельные карточки пред-проверки (`precheck-*`), проверит их и выведет прямо в чат **рекомендацию модели/уровня**, **имя ветки** и **текст готового промпта для ручной пересылки в окно Исполнителя**.
@@ -169,6 +170,11 @@ agy-vm init <owner>/project-a                               # клон в оба
 agy-vm init <owner>/project-b                               # подключение любого следующего проекта (сначала дать доступ PAT)
 agy-vm pull [repo|all]                                      # fetch --prune + pull --ff-only в coordinator и main (или all)
 agy-vm trust [repo]                                         # обновить доверие путей (agy, Claude, Codex и Grok)
+
+# --- Передача файлов с Mac внутрь изолированной VM (в ~/projects/<repo>/inbox/ + @пути в pbcopy) ---
+agy-vm put <file...>                                        # в agy-coord (AGY_DEFAULT_REPO или rvl-online) + @/home/... в pbcopy
+agy-vm put <repo> <file...>                                 # в /home/agy-coord/projects/<repo>/inbox/ + @/home/... в pbcopy
+agy-vm put --exec [repo] <file...>                          # в контур исполнителя /home/agy-exec/projects/<repo>/inbox/
 
 # --- Генерация стартового промпта Координатора в буфер Mac (Cmd+V) ---
 agy-vm prompt [repo]                                        # для Antigravity (по умолчанию единственный проект или AGY_DEFAULT_REPO)

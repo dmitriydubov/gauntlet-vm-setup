@@ -4,21 +4,188 @@ set -euo pipefail
 
 export DEBIAN_FRONTEND=noninteractive
 
-echo "==> [1/7] Configuring /etc/sysctl.d/99-agy.conf and /etc/sysctl.d/99-keepalive.conf"
+echo "==> [1/7] Configuring sysctl (inotify, IPv6 off, TCP keepalive) and IPv4 precedence (/etc/gai.conf)"
 cat <<'EOF' > /etc/sysctl.d/99-agy.conf
 fs.inotify.max_user_instances = 1024
 fs.inotify.max_user_watches = 524288
 kernel.apparmor_restrict_unprivileged_userns = 0
 EOF
-rm -f /etc/sysctl.d/99-gauntlet.conf
+cat <<'EOF' > /etc/sysctl.d/99-gauntlet.conf
+net.ipv6.conf.all.disable_ipv6 = 1
+net.ipv6.conf.default.disable_ipv6 = 1
+net.ipv6.conf.lo.disable_ipv6 = 1
+EOF
 cat <<'EOF' > /etc/sysctl.d/99-keepalive.conf
 net.ipv4.tcp_keepalive_time = 25
 net.ipv4.tcp_keepalive_intvl = 10
 net.ipv4.tcp_keepalive_probes = 5
 EOF
 sysctl --system >/dev/null
+sysctl -w net.ipv6.conf.eth0.disable_ipv6=1 >/dev/null 2>&1 || true
 sysctl fs.inotify.max_user_instances fs.inotify.max_user_watches kernel.apparmor_restrict_unprivileged_userns \
-  net.ipv4.tcp_keepalive_time net.ipv4.tcp_keepalive_intvl net.ipv4.tcp_keepalive_probes
+  net.ipv6.conf.all.disable_ipv6 net.ipv4.tcp_keepalive_time net.ipv4.tcp_keepalive_intvl net.ipv4.tcp_keepalive_probes
+
+if [ -f /etc/gai.conf ]; then
+  sed -i -E 's/^#\s*(precedence\s+::ffff:0:0\/96\s+100)/\1/' /etc/gai.conf
+fi
+if ! grep -Eq '^\s*precedence\s+::ffff:0:0/96\s+100' /etc/gai.conf 2>/dev/null; then
+  echo 'precedence ::ffff:0:0/96  100' >> /etc/gai.conf
+fi
+HN_CUR="$(hostname)"
+if ! grep -q "$HN_CUR" /etc/hosts; then
+  echo "127.0.1.1 ${HN_CUR}" >> /etc/hosts
+fi
+cat <<'DNS_PY' > /usr/local/sbin/agy-ipv4-dns
+#!/usr/bin/env python3
+"""Local IPv4-first DNS proxy for Lima VM over macOS TUN/VPN.
+Returns instant NODATA (NOERROR, 0 answers) for AAAA (28) and HTTPS (65) queries
+so dual-stack resolvers never stall for 4s on unrouted IPv6 upstream timeouts,
+and forwards all other queries to the Lima gateway DNS server.
+"""
+import asyncio, struct, subprocess
+
+def detect_upstream() -> str:
+    try:
+        out = subprocess.check_output(["ip", "-4", "route", "show", "default"], text=True)
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[0] == "default" and parts[1] == "via":
+                return parts[2]
+    except Exception:
+        pass
+    return "192.168.5.2"
+
+def parse_single_qtype(pkt: bytes):
+    if len(pkt) < 17 or struct.unpack("!H", pkt[4:6])[0] != 1:
+        return None, 0
+    idx, n = 12, len(pkt)
+    while idx < n:
+        ln = pkt[idx]
+        if ln == 0:
+            idx += 1
+            break
+        if (ln & 0xC0) == 0xC0:
+            idx += 2
+            break
+        idx += 1 + ln
+    if idx + 4 > n:
+        return None, 0
+    return struct.unpack("!H", pkt[idx:idx + 2])[0], idx + 4
+
+def make_nodata(pkt: bytes, qend: int) -> bytes:
+    txid, req_flags = struct.unpack("!HH", pkt[:4])
+    return struct.pack("!HHHHHH", txid, 0x8080 | (req_flags & 0x0100), 1, 0, 0, 0) + pkt[12:qend]
+
+class UpstreamClient(asyncio.DatagramProtocol):
+    def __init__(self, fut: asyncio.Future):
+        self.fut = fut
+    def datagram_received(self, data: bytes, addr):
+        if not self.fut.done():
+            self.fut.set_result(data)
+    def error_received(self, exc):
+        if not self.fut.done():
+            self.fut.set_exception(exc)
+
+class LocalDNSServer(asyncio.DatagramProtocol):
+    def __init__(self, upstream_host: str):
+        self.upstream = (upstream_host, 53)
+        self.transport = None
+    def connection_made(self, transport):
+        self.transport = transport
+    def datagram_received(self, data: bytes, addr):
+        qtype, qend = parse_single_qtype(data)
+        if qtype in (28, 65):
+            self.transport.sendto(make_nodata(data, qend), addr)
+            return
+        asyncio.create_task(self._forward(data, addr))
+    async def _forward(self, data: bytes, addr):
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        tr, _ = await loop.create_datagram_endpoint(lambda: UpstreamClient(fut), remote_addr=self.upstream)
+        try:
+            tr.sendto(data)
+            resp = await asyncio.wait_for(fut, timeout=1.5)
+            self.transport.sendto(resp, addr)
+        except Exception:
+            if len(data) >= 12:
+                txid, req_flags = struct.unpack("!HH", data[:4])
+                self.transport.sendto(struct.pack("!HHHHHH", txid, 0x8082 | (req_flags & 0x0100), 0, 0, 0, 0), addr)
+        finally:
+            tr.close()
+
+async def handle_tcp(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, upstream_host: str):
+    try:
+        hdr = await asyncio.wait_for(reader.readexactly(2), timeout=2.0)
+        data = await asyncio.wait_for(reader.readexactly(struct.unpack("!H", hdr)[0]), timeout=2.0)
+        qtype, qend = parse_single_qtype(data)
+        if qtype in (28, 65):
+            resp = make_nodata(data, qend)
+            writer.write(struct.pack("!H", len(resp)) + resp)
+            await writer.drain()
+            return
+        ur, uw = await asyncio.wait_for(asyncio.open_connection(upstream_host, 53), timeout=1.5)
+        try:
+            uw.write(hdr + data)
+            await uw.drain()
+            uhdr = await asyncio.wait_for(ur.readexactly(2), timeout=1.5)
+            uresp = await asyncio.wait_for(ur.readexactly(struct.unpack("!H", uhdr)[0]), timeout=1.5)
+            writer.write(uhdr + uresp)
+            await writer.drain()
+        finally:
+            uw.close()
+    except Exception:
+        pass
+    finally:
+        writer.close()
+
+async def main():
+    upstream = detect_upstream()
+    loop = asyncio.get_running_loop()
+    await loop.create_datagram_endpoint(lambda: LocalDNSServer(upstream), local_addr=("127.0.0.1", 53))
+    srv = await asyncio.start_server(lambda r, w: handle_tcp(r, w, upstream), "127.0.0.1", 53)
+    async with srv:
+        await srv.serve_forever()
+
+if __name__ == "__main__":
+    asyncio.run(main())
+DNS_PY
+chmod 0755 /usr/local/sbin/agy-ipv4-dns
+
+mkdir -p /etc/systemd/resolved.conf.d
+cat <<'EOF' > /etc/systemd/resolved.conf.d/10-agy-no-stub.conf
+[Resolve]
+DNSStubListener=no
+EOF
+
+cat <<'EOF' > /etc/systemd/system/agy-ipv4-dns.service
+[Unit]
+Description=Local IPv4-first DNS proxy (instant NODATA for AAAA over macOS TUN)
+After=network-online.target systemd-resolved.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/agy-ipv4-dns
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl restart systemd-resolved
+systemctl enable --now agy-ipv4-dns.service
+systemctl restart agy-ipv4-dns.service
+
+sed -i -E 's/^hosts:.*/hosts: files dns/' /etc/nsswitch.conf
+rm -f /etc/resolv.conf
+cat <<'EOF' > /etc/resolv.conf
+# Managed by agy-setup: local agy-ipv4-dns (instant NODATA for AAAA) + fast timeout
+nameserver 127.0.0.1
+options edns0 trust-ad timeout:1 attempts:2
+EOF
+chmod 0644 /etc/resolv.conf
 
 echo "==> [2/7] Installing base system packages, OpenJDK 21 + 25, Playwright Chromium deps, bubblewrap, poppler-utils, python3, tmux, headless keyring"
 apt-get update -qq
@@ -252,15 +419,28 @@ with open(tmp, "w", encoding="utf-8") as f:
 os.chmod(tmp, 0o600)
 os.replace(tmp, settings_path)
 
-if user == "agy-coord" and os.path.exists(claude_path) and plan_dirs:
+if os.path.exists(claude_path):
     with open(claude_path, "r", encoding="utf-8") as f:
         ccfg = json.load(f)
-    callow = ccfg.setdefault("permissions", {}).setdefault("allow", [])
-    for pdir in plan_dirs:
-        for prefix in ("Read", "Edit", "Write"):
-            crule = f"{prefix}({pdir}/**)"
-            if crule not in callow:
-                callow.append(crule)
+    cenv = ccfg.setdefault("env", {})
+    cenv["DISABLE_AUTOUPDATER"] = "1"
+    raw_callow = ccfg.setdefault("permissions", {}).setdefault("allow", [])
+    callow = []
+    for item in raw_callow:
+        if isinstance(item, str) and item.startswith("Write(") and item.endswith(")"):
+            edit_item = "Edit(" + item[len("Write("):]
+            if edit_item not in raw_callow and edit_item not in callow:
+                callow.append(edit_item)
+            continue
+        if item not in callow:
+            callow.append(item)
+    if user == "agy-coord" and plan_dirs:
+        for pdir in plan_dirs:
+            for prefix in ("Read", "Edit"):
+                crule = f"{prefix}({pdir}/**)"
+                if crule not in callow:
+                    callow.append(crule)
+    ccfg["permissions"]["allow"] = callow
     ctmp = f"{claude_path}.tmp"
     with open(ctmp, "w", encoding="utf-8") as f:
         json.dump(ccfg, f, indent=2, ensure_ascii=False)

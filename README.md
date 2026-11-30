@@ -8,17 +8,19 @@
 * **Инструментарий VM:** OpenJDK 21 + OpenJDK 25 (для проектов на Gradle 9.8+), Node.js 22 LTS + Corepack, системные библиотеки Chromium для Playwright, Docker Engine (`CgroupDriver=systemd`), `gh`, `btop`, `bubblewrap`, `ripgrep`, `poppler-utils`, `tmux`.
 * **Модель разрешений и защита от 60s EOF:**
   * На хостовом Mac (`./bootstrap-mac.sh`): `"toolPermission": "request-review"` + 86 доменов документации (`--host-mac`), глобальный `~/.gemini/GEMINI.md` (лимит `<= 120` строк на вызов `write_to_file` / `replace_file_content`) и постоянный `LaunchDaemon` `/Library/LaunchDaemons/com.local.tcpkeepalive.plist` (`keepidle=25000`, `keepintvl=10000`).
-  * Внутри VM (`agy-coord`, `agy-exec`): `"toolPermission": "always-proceed"`, `"agentMode": "accept-edits"`, полный список `permissions.deny` (в `~/.claude/settings.json` — правила `Edit(...)` без устаревших `Write(...)`), глобальный `~/.gemini/GEMINI.md` (`<= 120` строк на вызов), расширенный allowlist штатных утилит в `~/.claude/settings.json` и `/etc/sysctl.d/99-keepalive.conf` (`time=25`, `intvl=10`, `probes=5`).
+  * Внутри VM (`agy-coord`, `agy-exec`): `"toolPermission": "always-proceed"`, `"agentMode": "accept-edits"`, полный список `permissions.deny` (в `~/.claude/settings.json` — правила `Edit(...)` без устаревших `Write(...)` и `"DISABLE_AUTOUPDATER": "1"` в `"env"`), глобальный `~/.gemini/GEMINI.md` (`<= 120` строк на вызов), расширенный allowlist штатных утилит в `~/.claude/settings.json`, `/etc/sysctl.d/99-keepalive.conf` (`time=25`, `intvl=10`, `probes=5`), `/etc/sysctl.d/99-gauntlet.conf` (отключение немаршрутизируемого IPv6) и локальный `agy-ipv4-dns.service` (`127.0.0.1:53`, мгновенный `NODATA` на `AAAA` + `options timeout:1 attempts:2` без 4-секундных таймаутов поверх macOS TUN/VPN).
 * **Контуры внутри VM** (`chmod 0700`, без `sudo`, раздельные `~/.gemini`, `~/.gradle`, `~/.config/gauntlet/host.properties`, `gnome-keyring`):
   * **`agy-coord` (координатор серий):**
     * `/home/agy-coord/projects/<repo>/coordinator` — клон основной ветки
     * `/home/agy-coord/projects/<repo>/plan/plan.md` — план серии (вне git)
     * `/home/agy-coord/projects/<repo>/plan/coordinator-prompt{,-claude,-codex,-grok}.ready.md` — готовые стартовые промпты координатора (общий `plan.md`, генерируются на лету через `agy-vm prompt`)
     * `/home/agy-coord/projects/<repo>/plan/precheck/` — задания и `.ndjson`-отчёты карточек `precheck-*`
+    * `/home/agy-coord/projects/<repo>/inbox/` — входящие материалы с Mac (`.pdf`, `.docx`, `.md`, скриншоты, архивы; передаются через `agy-vm put`)
     * `/home/agy-coord/projects/<repo>/pc-*` и `verify` — временные `git worktree` карточек и проверки после мержа
   * **`agy-exec` (исполнитель шагов):**
     * `/home/agy-exec/projects/<repo>/main` — базовый чистый клон
     * `/home/agy-exec/projects/<repo>/step-<id>` — изолированные `git worktree` рабочих шагов (параллелизм задаётся динамически через `~/.config/gauntlet/host.properties`)
+    * `/home/agy-exec/projects/<repo>/inbox/` — входящие файлы для сессии исполнителя (`agy-vm put --exec`)
 * **Управляющий CLI на Mac:** [bin/agy-vm](bin/agy-vm) (симлинк `~/.local/bin/agy-vm`).
 
 ---
@@ -89,6 +91,20 @@ agy-vm step medius m04 -c
 agy-vm step <repo> <id> -r <CONVERSATION_ID>
 ```
 
+### Передача файлов с Mac внутрь изолированной VM (`agy-vm put`)
+Так как домашний каталог Mac не монтируется в VM (`mounts: []`), для передачи ТЗ, `.pdf`, `.docx`, `.md`, скриншотов и архивов (включая имена с пробелами и кириллицей) используется потоковая подкоманда `agy-vm put`. Она побайтово передаёт файлы через `stdin` под целевым пользователем (`sudo -u agy-coord` или `agy-exec`, права `0644`, проверка `SHA-256`, без временных файлов от чужого `uid`) в `/home/<user>/projects/<repo>/inbox/<basename>` и сразу копирует список `@/home/...` путей в буфер обмена Mac (`pbcopy`) для вставки через `Cmd+V`:
+
+```zsh
+# В контур координатора agy-coord (если 1-й аргумент — файл на Mac, берётся AGY_DEFAULT_REPO=rvl-online):
+agy-vm put ~/Downloads/"ТЗ от заказчика.pdf"
+
+# Несколько файлов и явное имя репозитория:
+agy-vm put medius ~/Downloads/spec.docx ~/Desktop/"Снимок экрана 1.png"
+
+# В контур исполнителя agy-exec (/home/agy-exec/projects/<repo>/inbox/):
+agy-vm put --exec rvl-online ~/Downloads/fixture.zip
+```
+
 ### Независимое внешнее ревью PR из VM (`agy-vm review`)
 Подкоманда `agy-vm review` (реализована в [bin/agy-vm-review](bin/agy-vm-review)) выкачивает голову PR и `merge-base` в изолированные read-only `git worktree` внутри `/home/agy-exec/reviews/<engine>-<repo>-pr<N>/{head,base}`, копирует готовый промпт ревью в буфер обмена Mac и открывает чистую read-only сессию (работает для любого `[owner/]repo` даже без предварительного `agy-vm init`). Если в доверенной базе `../base` есть `gauntlet/hooks/stop_gate.py`, промпт автоматически включает механические проверки Gauntlet `4.12.0` (`--diff-digest`, `prose_check.py`, `report_check.py`) строго из `../base`, не запуская скрипты проверяемой ветки:
 
@@ -124,6 +140,7 @@ agy-vm codex-exec [repo] <step> [branch] [effort] [model] [-c|-r <id>] # исп�
 agy-vm grok-coord [repo] [model] [effort] [-c|-r <id>]           # координатор на Grok Build (grok-4.7, xhigh; или agy-vm coord --grok ...)
 agy-vm grok-exec [repo] <step> [branch] [effort] [model] [-c|-r <id>]  # исполнитель на Grok Build (grok-4.7, high; или agy-vm step --grok ...)
 agy-vm review --<fable|opus|astra|grok> [owner/]repo <PR>        # независимое read-only ревью PR в изолированном worktree (--copy/--list/--clean)
+agy-vm put [--exec] [repo] <file...>              # передать файлы с Mac в ~/projects/<repo>/inbox/ (0644) и скопировать @пути в pbcopy
 agy-vm trust [repo]                               # обновить доверие путей (agy, Claude, Codex и Grok trusted_folders.toml)
 agy-vm shell coord                                # интерактивный bash под agy-coord
 agy-vm shell exec                                 # интерактивный bash под agy-exec

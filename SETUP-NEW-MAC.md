@@ -75,9 +75,9 @@ cd ~/vm-setup
 4. Создаст симлинк `~/vm-setup/bin/agy-vm -> ~/.local/bin/agy-vm`.
 5. Создаст и запустит VM `agy-gauntlet` из `agy-gauntlet.lima.yaml` (`mounts: []`, `hostLoopback: false`, `forwardAgent: false` — полная изоляция от диска и сети Mac).
 6. Передаст скрипты провижининга в `/usr/local/share/agy-setup` внутри VM и выполнит:
-   - `provision-system.sh`: `sysctl` (включая TCP keepalive и `inotify`), OpenJDK 21 + 25, Node.js 22 LTS + Corepack, Docker Engine (`CgroupDriver=systemd`), `gh`, `btop`, `bubblewrap`, `ripgrep`, `poppler-utils`, `tmux`, `gnome-keyring`, `@xai-official/grok`, `@openai/codex`, изолированных пользователей без `sudo` (`agy-coord`, `agy-exec`, `chmod 0700`) и утилиты `/usr/local/bin/agy-{unlock-keyring,trust,as,card-check}`;
+   - `provision-system.sh`: `sysctl` (включая TCP keepalive, `inotify` и отключение немаршрутизируемого IPv6 в `99-gauntlet.conf`), приоритет IPv4 в `/etc/gai.conf`, локальный `agy-ipv4-dns.service` + `options timeout:1 attempts:2` (убирает 4-секундные задержки `AAAA` поверх macOS TUN/VPN), OpenJDK 21 + 25, Node.js 22 LTS + Corepack, Docker Engine (`CgroupDriver=systemd`), `gh`, `btop`, `bubblewrap`, `ripgrep`, `poppler-utils`, `tmux`, `gnome-keyring`, `@xai-official/grok`, `@openai/codex`, изолированных пользователей без `sudo` (`agy-coord`, `agy-exec`, `chmod 0700`) и утилиты `/usr/local/bin/agy-{unlock-keyring,trust,as,card-check}`;
    - `preload-images.sh`: предзагрузка Docker-образов Testcontainers (`postgres`, `rabbitmq`, `ryuk`, `minio`) + проверка `docker pause/unpause` и запуска RabbitMQ на ARM64;
-   - `setup-user.sh coord` и `setup-user.sh exec`: установка нативных `agy` и `claude`, очистка `~/.gradle/gradle.properties` от жёстко зашитых `gauntlet.gherkinShards` / `gauntlet.pitThreads` (параллелизм вычисляется динамически через `host_sizing.py`), генерация конфигов (`"toolPermission": "always-proceed"`, `"agentMode": "accept-edits"`, полный список `permissions.deny`, расширенный allowlist штатных утилит в `~/.claude/settings.json`) и запись глобального `~/.gemini/GEMINI.md` (`<= 120` строк за вызов) в обоих контурах.
+   - `setup-user.sh coord` и `setup-user.sh exec`: установка нативных `agy` и `claude`, очистка `~/.gradle/gradle.properties` от жёстко зашитых `gauntlet.gherkinShards` / `gauntlet.pitThreads` (параллелизм вычисляется динамически через `host_sizing.py`), генерация конфигов (`"toolPermission": "always-proceed"`, `"agentMode": "accept-edits"`, полный список `permissions.deny`, `"DISABLE_AUTOUPDATER": "1"` и правила `Edit(...)` без устаревших `Write(...)` в `~/.claude/settings.json`) и запись глобального `~/.gemini/GEMINI.md` (`<= 120` строк за вызов) в обоих контурах.
 
 > Если нужно обновить только настройки хостового Mac и симлинк без провижининга VM:
 > ```zsh
@@ -260,6 +260,7 @@ agy-vm status         # статус VM, памяти, Docker, авториза�
 agy-vm stats          # снимок CPU/RAM (Mac + VM), PSI, free -h, топ-15 процессов по RSS и docker stats
 agy-vm top            # мониторинг CPU / RAM / дисков / процессов VM в реальном времени (btop)
 agy-vm stop           # остановить VM после работы и вернуть RAM хостовому Mac
+agy-vm put [--exec] [repo] <file...> # передать файлы с Mac в ~/projects/<repo>/inbox/ (0644) + @пути в pbcopy
 agy-vm trust [repo]   # пересобрать trustedWorkspaces (agy) и точечное доверие ~/.codex/config.toml
 ```
 

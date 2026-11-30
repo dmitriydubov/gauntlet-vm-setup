@@ -540,7 +540,7 @@ def main() -> None:
             entry for entry in sorted(os.listdir(projects_root))
             if not entry.startswith(".") and os.path.isdir(os.path.join(projects_root, entry))
         ]
-        for prefix in ("Read", "Edit", "Write"):
+        for prefix in ("Read", "Edit"):
             r_glob = f"{prefix}({home}/projects/*/plan/**)"
             if r_glob not in claude_allow:
                 claude_allow.append(r_glob)
@@ -549,13 +549,37 @@ def main() -> None:
                 if r_repo not in claude_allow:
                     claude_allow.append(r_repo)
         for prev in claude_existing.get("permissions", {}).get("allow", []):
+            if isinstance(prev, str) and prev.startswith("Write(") and prev.endswith(")"):
+                edit_equiv = "Edit(" + prev[len("Write("):]
+                if "/plan/" in edit_equiv and edit_equiv not in claude_allow:
+                    claude_allow.append(edit_equiv)
+                continue
             if "/plan/" in prev and prev not in claude_allow:
                 claude_allow.append(prev)
 
     claude_deny = build_claude_deny(home)
     claude_cfg = dict(claude_existing)
+    claude_env = dict(claude_existing.get("env") or {})
+    claude_env["DISABLE_AUTOUPDATER"] = "1"
+    claude_cfg["env"] = claude_env
     claude_cfg["permissions"] = {"allow": claude_allow, "deny": claude_deny}
     write_json_0600(claude_path, claude_cfg)
+
+    # Keep ~/.claude.json autoUpdates=false & clear stuck install_failed state (preserving auth/keys)
+    claude_state_path = os.path.join(home, ".claude.json")
+    if os.path.exists(claude_state_path):
+        cstate = load_json_if_exists(claude_state_path)
+        if cstate:
+            cstate["autoUpdates"] = False
+            for bad_k in ("autoUpdateStatus", "lastUpdateStatus", "installStatus"):
+                if cstate.get(bad_k) == "install_failed":
+                    cstate.pop(bad_k, None)
+            write_json_0600(claude_state_path, cstate)
+    last_upd_path = os.path.join(claude_dir, ".last-update-result.json")
+    if os.path.exists(last_upd_path):
+        lupd = load_json_if_exists(last_upd_path)
+        if lupd.get("status") == "install_failed" or lupd.get("outcome") == "failed":
+            os.remove(last_upd_path)
 
     # 3. Grok Build ~/.grok/config.toml
     grok_path = ensure_grok_config(home)

@@ -502,6 +502,168 @@ cmd_trust() {
   vm_exec_user agy-exec "/usr/local/bin/agy-trust ${repo}"
 }
 
+cmd_put() {
+  local target_user="agy-coord"
+  local pos=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --exec)  target_user="agy-exec"; shift ;;
+      --coord) target_user="agy-coord"; shift ;;
+      -h|--help)
+        echo "Использование: agy-vm put [--exec] [repo] <file...>"
+        return 0
+        ;;
+      --) shift; pos+=("$@"); break ;;
+      -*)
+        echo "Ошибка (put): неизвестный флаг '$1'." >&2
+        echo "Использование: agy-vm put [--exec] [repo] <file...>" >&2
+        exit 1
+        ;;
+      *) pos+=("$1"); shift ;;
+    esac
+  done
+
+  if [ ${#pos[@]} -lt 1 ]; then
+    echo "Использование: agy-vm put [--exec] [repo] <file...>" >&2
+    exit 1
+  fi
+
+  local first_raw="${pos[1]}"
+  local first_exp="$first_raw"
+  [[ "$first_exp" == "~/"* ]] && first_exp="${HOME}/${first_exp#~/}"
+
+  local repo=""
+  local raw_files=()
+  if [ -f "$first_exp" ]; then
+    repo="${DEFAULT_REPO:-rvl-online}"
+    repo="${repo##*/}"
+    raw_files=("${pos[@]}")
+  else
+    if [ -d "$first_exp" ] && [[ "$first_raw" == /* || "$first_raw" == ./* || "$first_raw" == ../* || "$first_raw" == "~/"* ]]; then
+      echo "Ошибка (put): '${first_raw}' является каталогом (передайте файлы или архив .zip/.tar.gz)." >&2
+      exit 1
+    fi
+    if [ ${#pos[@]} -lt 2 ]; then
+      echo "Ошибка (put): файл '${first_raw}' не найден на Mac (или не указаны файлы после имени репозитория)." >&2
+      echo "Использование: agy-vm put [--exec] [repo] <file...>" >&2
+      exit 1
+    fi
+    if [[ "$first_raw" == /* || "$first_raw" == ./* || "$first_raw" == ../* || "$first_raw" == "~/"* ]] || \
+       ! [[ "$first_raw" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)?$ ]]; then
+      echo "Ошибка (put): файл '${first_raw}' не найден на Mac." >&2
+      exit 1
+    fi
+    repo="${first_raw##*/}"
+    raw_files=("${pos[@]:1}")
+  fi
+
+  if [ -z "$repo" ] || [ "$repo" = "." ] || [ "$repo" = ".." ] || ! [[ "$repo" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "Ошибка (put): некорректное имя репозитория '${repo}'." >&2
+    exit 1
+  fi
+
+  local files=()
+  local rf ef
+  for rf in "${raw_files[@]}"; do
+    ef="$rf"
+    [[ "$ef" == "~/"* ]] && ef="${HOME}/${ef#~/}"
+    if [ -d "$ef" ]; then
+      echo "Ошибка (put): '${rf}' является каталогом (передайте файлы или архив .zip/.tar.gz)." >&2
+      exit 1
+    fi
+    if [ ! -f "$ef" ] || [ ! -r "$ef" ]; then
+      echo "Ошибка (put): файл '${rf}' не найден или недоступен для чтения на Mac." >&2
+      exit 1
+    fi
+    files+=("$ef")
+  done
+
+  ensure_vm_running
+
+  local put_py put_py_b64
+  put_py=$(cat <<'PY'
+import base64, hashlib, os, sys, tempfile, unicodedata
+
+repo = sys.argv[2]
+raw_name = base64.b64decode(sys.argv[3]).decode("utf-8")
+bname = unicodedata.normalize("NFC", os.path.basename(raw_name))
+if not bname or bname in (".", "..") or "/" in bname or "\x00" in bname or "\n" in bname or "\r" in bname:
+    sys.exit(f"Invalid basename: {bname!r}")
+
+inbox_dir = os.path.join(os.path.expanduser("~"), "projects", repo, "inbox")
+os.makedirs(inbox_dir, mode=0o700, exist_ok=True)
+os.chmod(inbox_dir, 0o700)
+dst_path = os.path.join(inbox_dir, bname)
+
+h = hashlib.sha256()
+total = 0
+fd, tmp_path = tempfile.mkstemp(prefix=".put-", dir=inbox_dir)
+try:
+    with os.fdopen(fd, "wb") as out:
+        while True:
+            chunk = sys.stdin.buffer.read(65536)
+            if not chunk:
+                break
+            out.write(chunk)
+            h.update(chunk)
+            total += len(chunk)
+        out.flush()
+        os.fsync(out.fileno())
+    os.chmod(tmp_path, 0o644)
+    os.replace(tmp_path, dst_path)
+except BaseException:
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+    raise
+
+sys.stdout.buffer.write(f"{total}\t{h.hexdigest()}\t{dst_path}\n".encode("utf-8"))
+PY
+)
+  put_py_b64="$(printf '%s' "$put_py" | base64 | tr -d '\r\n')"
+
+  echo "==> Передача файлов в VM '${VM_NAME}' (контур: ${target_user}, репозиторий: ${repo}):"
+  local clip_items=()
+  local seen_paths=()
+  local src bname_b64 local_size local_sha out remote_size remote_sha dst_path
+  for src in "${files[@]}"; do
+    local_size="$(wc -c < "$src" | tr -d '[:space:]')"
+    local_sha="$(shasum -a 256 "$src" | awk '{print $1}')"
+    bname_b64="$(printf '%s' "${src:t}" | base64 | tr -d '\r\n')"
+    out="$(limactl shell --tty=false --workdir / "$VM_NAME" \
+      sudo -u "$target_user" -H \
+      python3 -I -c 'import base64,sys;exec(base64.b64decode(sys.argv[1]))' "$put_py_b64" "$repo" "$bname_b64" < "$src")"
+    out="${out%$'\r'}"
+    IFS=$'\t' read -r remote_size remote_sha dst_path <<< "$out"
+    if [ "$remote_size" != "$local_size" ] || [ "$remote_sha" != "$local_sha" ] || [ -z "$dst_path" ]; then
+      echo "Ошибка (put): сбой проверки целостности при передаче '${src}' (Mac: ${local_size}B/${local_sha}, VM: ${remote_size}B/${remote_sha})." >&2
+      exit 1
+    fi
+    echo "  [OK] ${dst_path} (${remote_size} байт, 0644, sha256=${remote_sha[1,12]}…)"
+    if (( ${seen_paths[(Ie)$dst_path]} == 0 )); then
+      seen_paths+=("$dst_path")
+      clip_items+=("@${dst_path}")
+    fi
+  done
+
+  limactl shell --tty=false --workdir / "$VM_NAME" \
+    sudo -u "$target_user" -H /usr/local/bin/agy-trust "$repo" >/dev/null 2>&1 || true
+
+  local clip_text="${(pj:\n:)clip_items}"
+  printf '%s' "$clip_text" | env -u LC_ALL LC_CTYPE=UTF-8 pbcopy
+  echo "Скопировано в буфер обмена macOS (Cmd+V):"
+  local item
+  for item in "${clip_items[@]}"; do
+    echo "  ${item}"
+  done
+  if [ "$target_user" = "agy-exec" ]; then
+    echo "Подсказка: вставьте пути через Cmd+V в активное окно исполнителя (agy-vm step ${repo} ...)."
+  else
+    echo "Подсказка: вставьте пути через Cmd+V в активное окно координатора (agy-vm coord ${repo})."
+  fi
+}
+
 claude_coord_prompt_template() {
   cat <<'EOF'
 Ты — координатор серии задач по методу gauntlet в репозитории {repo_slug}, модуль(и): {modules_str}, в Claude Code CLI. Слово запуска — `coordinate`.
@@ -1659,6 +1821,7 @@ usage() {
   agy-vm auth codex [coord|exec|both] [--key]                   Авторизация OpenAI Codex CLI (--device-auth или --key через stdin)
   agy-vm init <owner/repo>                                      Клонировать проект в agy-coord и agy-exec (например, my-org/my-project)
   agy-vm pull [repo|all]                                        Подтянуть origin (fetch --prune + pull --ff-only) в coordinator и main
+  agy-vm put [--exec] [repo] <file...>                          Передать файлы с Mac в ~/projects/<repo>/inbox/ внутри VM (+ @пути в pbcopy)
   agy-vm prompt [--agy|--claude|--codex|--grok] [repo]          Скопировать стартовый промпт координатора в буфер Mac (на лету из клона)
   agy-vm coord [--claude|--codex|--grok] [repo] [model] [eff]   Войти в tmux-сессию координатора (по умолч. agy: carbon, high)
   agy-vm step [--claude|--codex|--grok] [repo] <id> <branch>    Создать/открыть worktree шага (по умолч. agy: neon, high)
@@ -1686,6 +1849,7 @@ case "$SUBCMD" in
   top)                       cmd_top "$@" ;;
   init)                      cmd_init "$@" ;;
   pull)                      cmd_pull "$@" ;;
+  put)                       cmd_put "$@" ;;
   trust)                     cmd_trust "$@" ;;
   prompt)                    cmd_prompt "$@" ;;
   coord)                     cmd_coord "$@" ;;
