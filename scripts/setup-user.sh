@@ -18,6 +18,9 @@ export PATH="\$HOME/.local/bin:\$PATH"
 export JAVA_HOME="${JAVA_21_HOME}"
 export GAUNTLET_GATE_JAVA_HOME="${JAVA_21_HOME}"
 export ORG_GRADLE_PROJECT_publicRepositories=true
+unset GAUNTLET_GRADLE_ARGS
+export GIT_PAGER=cat
+export LESS="-FRX"
 export AGY_CLI_AUTO_COMPACT_OVERRIDE="80%"
 export AGY_CLI_DISABLE_AUTO_UPDATE=true
 export DISABLE_AUTOUPDATER=1
@@ -38,7 +41,20 @@ EOF
 
 chmod 0600 "$HOME/.agy_env"
 
-echo "==> [${USER_NAME}] Configuring ~/.gradle/gradle.properties (stripping hardcoded gauntlet shard/thread keys)"
+# Strip any legacy GAUNTLET_GRADLE_ARGS exports from shell startup files and live tmux environments
+for rc_file in "$HOME/.bashrc" "$HOME/.profile" "$HOME/.bash_profile"; do
+  if [ -f "$rc_file" ] && grep -q 'GAUNTLET_GRADLE_ARGS' "$rc_file" 2>/dev/null; then
+    sed -i '/GAUNTLET_GRADLE_ARGS/d' "$rc_file"
+  fi
+done
+if command -v tmux >/dev/null 2>&1 && tmux list-sessions >/dev/null 2>&1; then
+  tmux set-environment -gu GAUNTLET_GRADLE_ARGS 2>/dev/null || true
+  while IFS= read -r _ts; do
+    [ -n "$_ts" ] && tmux set-environment -u -t "$_ts" GAUNTLET_GRADLE_ARGS 2>/dev/null || true
+  done < <(tmux list-sessions -F '#{session_name}' 2>/dev/null || true)
+fi
+
+echo "==> [${USER_NAME}] Configuring ~/.gradle/gradle.properties (idletimeout=600000; stripping hardcoded gauntlet shard/thread keys)"
 mkdir -p "$HOME/.gradle"
 python3 - <<'PY'
 import os, re
@@ -50,7 +66,9 @@ defaults = [
     ("org.gradle.parallel", "true"),
     ("org.gradle.workers.max", "8"),
     ("org.gradle.vfs.watch", "true"),
+    ("org.gradle.daemon.idletimeout", "600000"),
 ]
+enforced = {"org.gradle.daemon.idletimeout": "600000"}
 default_keys = {k for k, _ in defaults}
 
 kept = []
@@ -61,8 +79,15 @@ if os.path.exists(path):
             if strip_re.match(line):
                 continue
             m = re.match(r"^\s*([A-Za-z0-9_.-]+)\s*[=:]", line)
-            if m and m.group(1) in default_keys:
-                seen.add(m.group(1))
+            if m:
+                key = m.group(1)
+                if key in enforced:
+                    if key not in seen:
+                        kept.append(f"{key}={enforced[key]}")
+                        seen.add(key)
+                    continue
+                if key in default_keys:
+                    seen.add(key)
             kept.append(line.rstrip("\n"))
 
 for k, v in defaults:
@@ -241,6 +266,42 @@ PY
 rm -f "$HOME/.gemini/config/hooks.json" "$HOME/.gemini/antigravity-cli/hooks.json"
 if [ -x /usr/local/bin/agy-trust ]; then
   /usr/local/bin/agy-trust || true
+fi
+
+if [ "$ROLE" = "exec" ]; then
+  mkdir -p "$HOME/.cache/gauntlet-timings"
+  chmod 0700 "$HOME/.cache/gauntlet-timings"
+  python3 - <<'PY'
+import glob, os, shutil
+
+home = os.path.expanduser("~")
+cache_base = os.path.join(home, ".cache", "gauntlet-timings")
+projects_dir = os.path.join(home, "projects")
+if os.path.isdir(projects_dir):
+    for repo in sorted(os.listdir(projects_dir)):
+        repo_dir = os.path.join(projects_dir, repo)
+        if repo.startswith(".") or not os.path.isdir(repo_dir):
+            continue
+        repo_cache = os.path.join(cache_base, repo)
+        os.makedirs(repo_cache, mode=0o700, exist_ok=True)
+        for step_dir in sorted(glob.glob(os.path.join(repo_dir, "step-*"))):
+            if not os.path.isdir(step_dir):
+                continue
+            cands = (
+                glob.glob(os.path.join(step_dir, "build", "gauntlet", "gherkin-feature-timings.tsv"))
+                + glob.glob(os.path.join(step_dir, "*", "build", "gauntlet", "gherkin-feature-timings.tsv"))
+            )
+            for src in cands:
+                if os.path.islink(src) or not os.path.isfile(src) or os.path.getsize(src) == 0:
+                    continue
+                rel = os.path.relpath(src, step_dir)
+                dst = os.path.join(repo_cache, rel)
+                if not os.path.exists(dst) or os.path.getmtime(src) > os.path.getmtime(dst):
+                    os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
+                    tmp = f"{dst}.tmp"
+                    shutil.copy2(src, tmp)
+                    os.replace(tmp, dst)
+PY
 fi
 
 # Pre-enable corepack shims for user if needed

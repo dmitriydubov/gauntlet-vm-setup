@@ -168,15 +168,269 @@ cmd_stop() {
   limactl stop "$VM_NAME"
 }
 
+warn_other_contour_heavy_build() {
+  local other_user="$1"
+  local warn_out
+  warn_out="$(limactl shell --tty=false --workdir / "$VM_NAME" python3 - "$other_user" <<'PY' 2>/dev/null || true
+import os, pwd, re, sys
+
+other = sys.argv[1]
+try:
+    target_uid = pwd.getpwnam(other).pw_uid
+except KeyError:
+    sys.exit(0)
+
+active_re = re.compile(
+    r"(?:GradleWrapperMain|gradle-wrapper\.jar|-Dorg\.gradle\.appname=gradlew|"
+    r"org\.gradle\.launcher\.GradleMain|GradleWorkerMain|org\.pitest|\bpitest\b|GherkinMutator)"
+)
+active = []
+java_rss_kb = 0
+for entry in os.listdir("/proc"):
+    if not entry.isdigit():
+        continue
+    try:
+        uid = None
+        rss_kb = 0
+        with open(f"/proc/{entry}/status", "r", encoding="utf-8", errors="replace") as sf:
+            for ln in sf:
+                if ln.startswith("Uid:"):
+                    uid = int(ln.split()[1])
+                elif ln.startswith("VmRSS:"):
+                    rss_kb = int(ln.split()[1])
+        if uid != target_uid:
+            continue
+        raw = open(f"/proc/{entry}/cmdline", "rb").read()
+        argv = [p.decode("utf-8", "replace") for p in raw.split(b"\x00") if p]
+        if not argv:
+            continue
+        exe = os.path.basename(argv[0])
+        if exe == "java":
+            java_rss_kb += rss_kb
+        if "--stop" in argv or "--status" in argv:
+            continue
+        joined = " ".join(argv)
+        if active_re.search(joined):
+            short = re.sub(r"-(?:cp|classpath)\s+\S+", "-cp ...", joined)
+            active.append((int(entry), short[:96]))
+    except OSError:
+        continue
+
+if not active:
+    sys.exit(0)
+
+mem_avail_gib = swap_free_gib = 0.0
+try:
+    with open("/proc/meminfo", "r", encoding="utf-8") as mf:
+        for ln in mf:
+            if ln.startswith("MemAvailable:"):
+                mem_avail_gib = int(ln.split()[1]) / 1048576.0
+            elif ln.startswith("SwapFree:"):
+                swap_free_gib = int(ln.split()[1]) / 1048576.0
+except OSError:
+    pass
+
+pid0, desc0 = active[0]
+print("================================================================================")
+print(f"[!] ВНИМАНИЕ (RAM / параллельная сборка): у '{other}' сейчас активен Gradle/PIT!")
+print(f"    Процесс: PID {pid0} ({desc0})")
+print(f"    Java RSS '{other}': ~{java_rss_kb / 1048576.0:.1f} GiB | Доступно RAM: {mem_avail_gib:.1f} GiB | Swap free: {swap_free_gib:.1f} GiB")
+print(f"    Не запускайте параллельный ./gradlew gauntlet / mutationGate, пока '{other}' не закончит сборку.")
+print("================================================================================")
+PY
+)"
+  if [ -n "$warn_out" ]; then
+    printf '%s\n' "$warn_out" >&2
+  fi
+}
+
+gauntlet_timings_py_b64() {
+  cat <<'PY' | base64 | tr -d '\r\n'
+import glob, os, shutil, subprocess, sys
+
+repo, step_dir = sys.argv[2], os.path.abspath(sys.argv[3])
+home = os.path.expanduser("~")
+cache_repo = os.path.join(home, ".cache", "gauntlet-timings", repo)
+os.makedirs(cache_repo, mode=0o700, exist_ok=True)
+repo_root = os.path.join(home, "projects", repo)
+
+freshest = {}
+for sd in sorted(glob.glob(os.path.join(repo_root, "step-*"))):
+    if not os.path.isdir(sd):
+        continue
+    for pat in (("build", "gauntlet", "gherkin-feature-timings.tsv"), ("*", "build", "gauntlet", "gherkin-feature-timings.tsv")):
+        for src in glob.glob(os.path.join(sd, *pat)):
+            if os.path.islink(src) or not os.path.isfile(src) or os.path.getsize(src) == 0:
+                continue
+            rel = os.path.relpath(src, sd)
+            mt = os.path.getmtime(src)
+            if rel not in freshest or mt > freshest[rel][0]:
+                freshest[rel] = (mt, src)
+
+for rel, (mt, src) in sorted(freshest.items()):
+    cdst = os.path.join(cache_repo, rel)
+    if not os.path.exists(cdst) or mt > os.path.getmtime(cdst):
+        os.makedirs(os.path.dirname(cdst), mode=0o700, exist_ok=True)
+        tmp = f"{cdst}.tmp"
+        shutil.copy2(src, tmp)
+        os.replace(tmp, cdst)
+
+if os.path.isdir(step_dir):
+    for pat in (("build", "gauntlet", "gherkin-feature-timings.tsv"), ("*", "build", "gauntlet", "gherkin-feature-timings.tsv")):
+        for csrc in sorted(glob.glob(os.path.join(cache_repo, *pat))):
+            if not os.path.isfile(csrc) or os.path.getsize(csrc) == 0:
+                continue
+            rel = os.path.relpath(csrc, cache_repo)
+            parts = rel.split(os.sep)
+            if len(parts) == 4 and not os.path.isdir(os.path.join(step_dir, parts[0])):
+                continue
+            dst = os.path.join(step_dir, rel)
+            if not os.path.exists(dst):
+                chk = subprocess.run(["git", "-C", step_dir, "check-ignore", "-q", rel], capture_output=True)
+                if chk.returncode != 0:
+                    continue
+                os.makedirs(os.path.dirname(dst), mode=0o755, exist_ok=True)
+                tmp = f"{dst}.tmp"
+                shutil.copy2(csrc, tmp)
+                os.chmod(tmp, 0o644)
+                os.replace(tmp, dst)
+                print(f"==> [timings] Предзаполнен {rel} из кэша ~/.cache/gauntlet-timings/{repo}/")
+PY
+}
+
+cmd_gc() {
+  ensure_vm_running
+  local target="both" dry_run="false"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      coord|agy-coord) target="coord"; shift ;;
+      exec|agy-exec)   target="exec"; shift ;;
+      both|all)        target="both"; shift ;;
+      -n|--dry-run)    dry_run="true"; shift ;;
+      -h|--help)       echo "Использование: agy-vm gc [coord|exec|both] [--dry-run]"; return 0 ;;
+      *) echo "Неизвестный аргумент gc: $1" >&2; exit 1 ;;
+    esac
+  done
+  local users=()
+  [ "$target" = "coord" ] || [ "$target" = "both" ] && users+=(agy-coord)
+  [ "$target" = "exec" ]  || [ "$target" = "both" ] && users+=(agy-exec)
+  local u
+  for u in "${users[@]}"; do
+    limactl shell --tty=false --workdir / "$VM_NAME" sudo -u "$u" -H python3 - "$dry_run" <<'PY'
+import glob, os, pwd, re, signal, subprocess, sys, time
+
+dry = sys.argv[1] == "true"
+uid = os.getuid()
+me = pwd.getpwuid(uid).pw_name
+env = dict(os.environ, JAVA_HOME="/usr/lib/jvm/java-21-openjdk-arm64")
+
+root_pids, live_ttys = set(), set()
+r_tm = subprocess.run(["tmux", "list-panes", "-a", "-F", "#{pane_pid}\t#{pane_tty}\t#{pane_dead}"], capture_output=True, text=True)
+if r_tm.returncode == 0:
+    for ln in r_tm.stdout.splitlines():
+        parts = ln.split("\t")
+        if len(parts) == 3 and parts[2].strip() == "0":
+            if parts[0].isdigit(): root_pids.add(int(parts[0]))
+            if parts[1].strip(): live_ttys.add(parts[1].strip())
+
+procs, children = {}, {}
+for e in os.listdir("/proc"):
+    if not e.isdigit(): continue
+    pid = int(e)
+    try:
+        puid, ppid, rss = None, 0, 0
+        for ln in open(f"/proc/{pid}/status", encoding="utf-8", errors="replace"):
+            if ln.startswith("Uid:"): puid = int(ln.split()[1])
+            elif ln.startswith("PPid:"): ppid = int(ln.split()[1])
+            elif ln.startswith("VmRSS:"): rss = int(ln.split()[1])
+        if puid != uid or pid == os.getpid(): continue
+        argv = [x.decode("utf-8", "replace") for x in open(f"/proc/{pid}/cmdline", "rb").read().split(b"\x00") if x]
+        if not argv: continue
+        tty = ""
+        try:
+            fd0 = os.readlink(f"/proc/{pid}/fd/0")
+            if fd0.startswith("/dev/pts/"): tty = fd0
+        except OSError: pass
+        procs[pid] = (ppid, rss, tty, argv)
+        children.setdefault(ppid, []).append(pid)
+    except OSError: continue
+
+live_pids, stack = set(root_pids), list(root_pids)
+while stack:
+    cur = stack.pop()
+    for ch in children.get(cur, ()):
+        if ch not in live_pids:
+            live_pids.add(ch); stack.append(ch)
+
+orphans = [p for p, (_, _, tty, av) in sorted(procs.items()) if os.path.basename(av[0]) == "agy" and "--remote-control" in av[1:] and p not in live_pids and (not tty or tty not in live_ttys)]
+if orphans:
+    kill_set, q = set(orphans), list(orphans)
+    while q:
+        for ch in children.get(q.pop(), ()):
+            if ch not in kill_set: kill_set.add(ch); q.append(ch)
+    orss = sum(procs[p][1] for p in kill_set if p in procs) / 1024.0
+    if dry:
+        print(f"[{me}] (dry-run) Найдены сироты agy --remote-control: PIDs={orphans} (~{orss:.0f} MiB)")
+    else:
+        for p in kill_set:
+            try: os.kill(p, signal.SIGTERM)
+            except OSError: pass
+        time.sleep(1.2)
+        for p in kill_set:
+            try: os.kill(p, signal.SIGKILL)
+            except OSError: pass
+        print(f"[{me}] Погашены осиротевшие agy --remote-control: PIDs={orphans} (~{orss:.0f} MiB)")
+
+act_re = re.compile(r"(?:GradleWrapperMain|gradle-wrapper\.jar|-Dorg\.gradle\.appname=gradlew|org\.gradle\.launcher\.GradleMain|GradleWorkerMain|org\.pitest|\bpitest\b|GherkinMutator|(?:^|/)gradlew$)")
+active = [p for p, (_, _, _, av) in sorted(procs.items()) if p not in set(orphans) and "--stop" not in av and "--status" not in av and act_re.search(" ".join(av))]
+daemons = [p for p, (_, _, _, av) in sorted(procs.items()) if ("org.gradle.launcher.daemon.bootstrap.GradleDaemon" in " ".join(av) or "KotlinCompileDaemon" in " ".join(av))]
+if active:
+    print(f"[{me}] Активная сборка Gradle (PID {active[0]}) — демоны ({len(daemons)}) не останавливаются.")
+elif daemons:
+    drss = sum(procs[p][1] for p in daemons) / 1048576.0
+    if dry:
+        print(f"[{me}] (dry-run) Простаивают демоны Gradle/Kotlin: PIDs={daemons} (~{drss:.2f} GiB)")
+    else:
+        gbins = set(glob.glob(os.path.expanduser("~/.gradle/wrapper/dists/*/*/*/bin/gradle")))
+        for p in daemons:
+            m = re.search(r"(/\S+/gradle-[^/\s]+)/lib/gradle-daemon-main-", " ".join(procs[p][3]))
+            if m and os.path.isfile(m.group(1) + "/bin/gradle"): gbins.add(m.group(1) + "/bin/gradle")
+        for gb in sorted(gbins):
+            subprocess.run([gb, "--stop"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.8)
+        for p in daemons:
+            if "KotlinCompileDaemon" in " ".join(procs[p][3]):
+                try: os.kill(p, signal.SIGTERM)
+                except OSError: pass
+        print(f"[{me}] Остановлены простаивающие демоны Gradle/Kotlin: {len(daemons)} шт. (~{drss:.2f} GiB освобождено)")
+elif not orphans:
+    print(f"[{me}] Сирот agy и простаивающих демонов Gradle нет.")
+PY
+  done
+}
+
 cmd_status() {
+  local run_gc="false"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --gc|--cleanup) run_gc="true"; shift ;;
+      -h|--help) echo "Использование: agy-vm status [--gc]"; return 0 ;;
+      *) echo "Неизвестный флаг status: $1" >&2; exit 1 ;;
+    esac
+  done
   echo "=== Lima instances ==="
   limactl list
   local st
   st="$(limactl list "$VM_NAME" --format '{{.Status}}' 2>/dev/null || true)"
   if [ "$st" = "Running" ]; then
+    if [ "$run_gc" = "true" ]; then
+      echo ""
+      echo "=== Soft GC (--gc: сиротские agy --remote-control и простаивающие Gradle-демоны) ==="
+      cmd_gc both
+    fi
     echo ""
     echo "=== VM resources & Docker ==="
-    limactl shell --workdir / "$VM_NAME" bash -lc 'free -h && echo "---" && df -h / && echo "---" && sudo docker info --format "Docker {{.ServerVersion}} | CgroupDriver={{.CgroupDriver}} | Containers={{.ContainersRunning}}/{{.Containers}}"'
+    limactl shell --workdir / "$VM_NAME" bash -lc 'free -h && echo "---" && (swapon --show | grep -q . && swapon --show || echo "swap: none") && echo "---" && df -h / && echo "---" && sudo docker info --format "Docker {{.ServerVersion}} | CgroupDriver={{.CgroupDriver}} | Containers={{.ContainersRunning}}/{{.Containers}}"'
     for u in agy-coord agy-exec; do
       echo ""
       echo "=== User: $u ==="
@@ -432,7 +686,8 @@ GW_EOF
     set -euo pipefail
     BASE=\"\$HOME/projects/${repo}\"
     MAIN_DIR=\"\$BASE/main\"
-    mkdir -p \"\$BASE\"
+    mkdir -p \"\$BASE\" \"\$HOME/.cache/gauntlet-timings/${repo}\"
+    chmod 0700 \"\$HOME/.cache/gauntlet-timings\" \"\$HOME/.cache/gauntlet-timings/${repo}\"
 
     if [ ! -d \"\$MAIN_DIR/.git\" ]; then
       gh repo clone '${slug}' \"\$MAIN_DIR\"
@@ -999,6 +1254,7 @@ cmd_coord() {
     extra_escaped="${(j: :)${(q)extra_args}}"
   fi
 
+  warn_other_contour_heavy_build agy-exec
   echo "==> Подключение к сессии координатора '${session_name}' (репозиторий: ${repo}, модель: ${model}, effort: ${effort})"
   echo "    Подсказка: скопировать стартовый промпт на Mac можно командой: agy-vm prompt ${repo}"
   vm_tty_user agy-coord "
@@ -1060,6 +1316,7 @@ cmd_claude_coord() {
     extra_escaped="${(j: :)${(q)extra_args}}"
   fi
 
+  warn_other_contour_heavy_build agy-exec
   echo "==> Подключение к Claude-сессии координатора '${session_name}' (репозиторий: ${repo}, модель: ${model}, effort: ${effort})"
   echo "    Подсказка: скопировать стартовый промпт на Mac можно командой: agy-vm prompt --claude ${repo}"
   vm_tty_user agy-coord "
@@ -1074,11 +1331,13 @@ cmd_claude_coord() {
     mkdir -p \"\$PLAN_DIR/precheck\"
     /usr/local/bin/agy-trust '${repo}' >/dev/null
     if tmux has-session -t '${session_name}' 2>/dev/null; then
+      tmux set-environment -t '${session_name}' BASH_DEFAULT_TIMEOUT_MS 600000 2>/dev/null || true
+      tmux set-environment -t '${session_name}' BASH_MAX_TIMEOUT_MS 5400000 2>/dev/null || true
       exec tmux attach-session -t '${session_name}'
     else
       cd \"\$COORD_DIR\"
       exec tmux new-session -s '${session_name}' -c \"\$COORD_DIR\" \
-        \"claude --permission-mode acceptEdits --add-dir '\$PLAN_DIR' --model '${model}' --effort '${effort}' ${extra_escaped}\"
+        \"export BASH_DEFAULT_TIMEOUT_MS=600000 BASH_MAX_TIMEOUT_MS=5400000; exec claude --permission-mode acceptEdits --add-dir '\$PLAN_DIR' --model '${model}' --effort '${effort}' ${extra_escaped}\"
     fi
   "
 }
@@ -1214,6 +1473,7 @@ cmd_claude_teleport() {
   fi
 
   ensure_vm_running
+  warn_other_contour_heavy_build agy-exec
 
   local safe_repo="${repo//[^a-zA-Z0-9_-]/-}"
   local coord_session="claude-coord-${safe_repo}"
@@ -1273,7 +1533,7 @@ cmd_claude_teleport() {
   remote_script=$(cat <<EOF
 set -euo pipefail
 COORD_DIR="\$HOME/projects/${repo}/coordinator"
-TP_CMD='[ -f "\$HOME/.agy_env" ] && . "\$HOME/.agy_env"; export PATH="\$HOME/.local/bin:\$PATH"; [ -z "\${JAVA_HOME:-}" ] && [ -d /usr/lib/jvm/java-21-openjdk-arm64 ] && export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-arm64; export GAUNTLET_GUARD=off GAUNTLET_STOP_HOOK=off ORG_GRADLE_PROJECT_publicRepositories=true; claude --permission-mode acceptEdits --add-dir "\$HOME/projects/${repo}/plan" ${tp_flag} || { rc=\$?; echo ""; echo "[claude-teleport] Выход с кодом \$rc. Нажмите Enter для закрытия tmux..."; read -r _; exit \$rc; }'
+TP_CMD='[ -f "\$HOME/.agy_env" ] && . "\$HOME/.agy_env"; export PATH="\$HOME/.local/bin:\$PATH"; [ -z "\${JAVA_HOME:-}" ] && [ -d /usr/lib/jvm/java-21-openjdk-arm64 ] && export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-arm64; unset GAUNTLET_GRADLE_ARGS; export BASH_DEFAULT_TIMEOUT_MS=600000 BASH_MAX_TIMEOUT_MS=5400000 GAUNTLET_GUARD=off GAUNTLET_STOP_HOOK=off ORG_GRADLE_PROJECT_publicRepositories=true; claude --permission-mode acceptEdits --add-dir "\$HOME/projects/${repo}/plan" ${tp_flag} || { rc=\$?; echo ""; echo "[claude-teleport] Выход с кодом \$rc. Нажмите Enter для закрытия tmux..."; read -r _; exit \$rc; }'
 cd "\$COORD_DIR"
 if [ '${target_session}' = '${coord_session}' ] && ! tmux has-session -t '${coord_session}' 2>/dev/null; then
   exec tmux new-session -s '${coord_session}' -c "\$COORD_DIR" "\$TP_CMD"
@@ -1340,6 +1600,7 @@ cmd_codex_coord() {
     codex_cmd="codex resume --no-daemon -m '${model}' -c 'model_reasoning_effort=${effort}' --add-dir '\$PLAN_DIR' ${extra_escaped} ${(q)resume_id}"
   fi
 
+  warn_other_contour_heavy_build agy-exec
   echo "==> Подключение к Codex-сессии координатора '${session_name}' (репозиторий: ${repo}, модель: ${model}, effort: ${effort})"
   echo "    Подсказка: скопировать стартовый промпт на Mac можно командой: agy-vm prompt --codex ${repo}"
   vm_tty_user agy-coord "
@@ -1419,8 +1680,9 @@ cmd_grok_coord() {
   elif [ "$resume_mode" = "id" ]; then
     resume_flags="-r ${(q)resume_id}"
   fi
-  local grok_cmd="unset GAUNTLET_GUARD GAUNTLET_STOP_HOOK; export ORG_GRADLE_PROJECT_publicRepositories=true; exec grok --trust --no-auto-update -m '${model}' --effort '${effort}' ${resume_flags} ${extra_escaped}"
+  local grok_cmd="unset GAUNTLET_GUARD GAUNTLET_STOP_HOOK GAUNTLET_GRADLE_ARGS; export ORG_GRADLE_PROJECT_publicRepositories=true; exec grok --trust --no-auto-update -m '${model}' --effort '${effort}' ${resume_flags} ${extra_escaped}"
 
+  warn_other_contour_heavy_build agy-exec
   echo "==> Подключение к Grok-сессии координатора '${session_name}' (репозиторий: ${repo}, модель: ${model}, effort: ${effort})"
   echo "    Подсказка: скопировать стартовый промпт на Mac можно командой: agy-vm prompt --grok ${repo}"
   vm_tty_user agy-coord "
@@ -1519,6 +1781,9 @@ cmd_step() {
     extra_escaped="${(j: :)${(q)extra_args}}"
   fi
 
+  local timings_b64
+  timings_b64="$(gauntlet_timings_py_b64)"
+  warn_other_contour_heavy_build agy-coord
   echo "==> Подготовка сессии исполнителя '${session_name}' (репозиторий: ${repo}, шаг: step-${step_id}, модель: ${model}, effort: ${effort})"
   vm_tty_user agy-exec "
     set -euo pipefail
@@ -1555,6 +1820,7 @@ cmd_step() {
       echo \"==> Используем существующий worktree \$STEP_DIR\"
     fi
 
+    python3 -I -c 'import base64,sys;exec(base64.b64decode(sys.argv[1]))' '${timings_b64}' '${repo}' \"\$STEP_DIR\"
     /usr/local/bin/agy-trust '${repo}'
 
     if [ -f \"\$STEP_DIR/.agents/hooks.json\" ]; then
@@ -1626,6 +1892,9 @@ cmd_claude_exec() {
     extra_escaped="${(j: :)${(q)extra_args}}"
   fi
 
+  local timings_b64
+  timings_b64="$(gauntlet_timings_py_b64)"
+  warn_other_contour_heavy_build agy-coord
   echo "==> Подготовка Claude-сессии исполнителя '${session_name}' (репозиторий: ${repo}, шаг: step-${step_id}, модель: ${model}, effort: ${effort})"
   vm_tty_user agy-exec "
     set -euo pipefail
@@ -1635,6 +1904,8 @@ cmd_claude_exec() {
       exit 1
     fi
     if tmux has-session -t '${session_name}' 2>/dev/null; then
+      tmux set-environment -t '${session_name}' BASH_DEFAULT_TIMEOUT_MS 600000 2>/dev/null || true
+      tmux set-environment -t '${session_name}' BASH_MAX_TIMEOUT_MS 5400000 2>/dev/null || true
       exec tmux attach-session -t '${session_name}'
     fi
     if [ ! -d \"\$STEP_DIR\" ]; then
@@ -1652,10 +1923,11 @@ cmd_claude_exec() {
         git -C \"\$MAIN_DIR\" worktree add -b '${branch}' \"\$STEP_DIR\" \"origin/\$DEFAULT_BRANCH\"
       fi
     fi
+    python3 -I -c 'import base64,sys;exec(base64.b64decode(sys.argv[1]))' '${timings_b64}' '${repo}' \"\$STEP_DIR\"
     /usr/local/bin/agy-trust '${repo}'
     cd \"\$STEP_DIR\"
     exec tmux new-session -s '${session_name}' -c \"\$STEP_DIR\" \
-      \"claude --permission-mode acceptEdits --model '${model}' --effort '${effort}' ${extra_escaped}\"
+      \"export BASH_DEFAULT_TIMEOUT_MS=600000 BASH_MAX_TIMEOUT_MS=5400000; exec claude --permission-mode acceptEdits --model '${model}' --effort '${effort}' ${extra_escaped}\"
   "
 }
 
@@ -1734,6 +2006,9 @@ cmd_codex_exec() {
     codex_cmd="codex resume --no-daemon -m '${model}' -c 'model_reasoning_effort=${effort}' ${extra_escaped} ${(q)resume_id}"
   fi
 
+  local timings_b64
+  timings_b64="$(gauntlet_timings_py_b64)"
+  warn_other_contour_heavy_build agy-coord
   echo "==> Подготовка Codex-сессии исполнителя '${session_name}' (репозиторий: ${repo}, шаг: step-${step_id}, модель: ${model}, effort: ${effort})"
   vm_tty_user agy-exec "
     set -euo pipefail
@@ -1758,6 +2033,7 @@ cmd_codex_exec() {
         git -C \"\$MAIN_DIR\" worktree add -b '${branch}' \"\$STEP_DIR\" \"origin/\$DEFAULT_BRANCH\"
       fi
     fi
+    python3 -I -c 'import base64,sys;exec(base64.b64decode(sys.argv[1]))' '${timings_b64}' '${repo}' \"\$STEP_DIR\"
     /usr/local/bin/agy-trust '${repo}'
     if [ ! -f \"\$STEP_DIR/.codex/hooks.json\" ]; then
       echo \"[!] Инфо: в \$STEP_DIR пока нет .codex/hooks.json (оверлей лежит в gauntlet/adapters/codex/overlay; файлы в репо не копируются).\"
@@ -1841,8 +2117,11 @@ cmd_grok_exec() {
   elif [ "$resume_mode" = "id" ]; then
     resume_flags="-r ${(q)resume_id}"
   fi
-  local grok_cmd="unset GAUNTLET_GUARD GAUNTLET_STOP_HOOK; export ORG_GRADLE_PROJECT_publicRepositories=true; exec grok --trust --no-auto-update -m '${model}' --effort '${effort}' ${resume_flags} ${extra_escaped}"
+  local grok_cmd="unset GAUNTLET_GUARD GAUNTLET_STOP_HOOK GAUNTLET_GRADLE_ARGS; export ORG_GRADLE_PROJECT_publicRepositories=true; exec grok --trust --no-auto-update -m '${model}' --effort '${effort}' ${resume_flags} ${extra_escaped}"
 
+  local timings_b64
+  timings_b64="$(gauntlet_timings_py_b64)"
+  warn_other_contour_heavy_build agy-coord
   echo "==> Подготовка Grok-сессии исполнителя '${session_name}' (репозиторий: ${repo}, шаг: step-${step_id}, модель: ${model}, effort: ${effort})"
   vm_tty_user agy-exec "
     set -euo pipefail
@@ -1867,6 +2146,7 @@ cmd_grok_exec() {
         git -C \"\$MAIN_DIR\" worktree add -b '${branch}' \"\$STEP_DIR\" \"origin/\$DEFAULT_BRANCH\"
       fi
     fi
+    python3 -I -c 'import base64,sys;exec(base64.b64decode(sys.argv[1]))' '${timings_b64}' '${repo}' \"\$STEP_DIR\"
     /usr/local/bin/agy-trust '${repo}'
     cd \"\$STEP_DIR\"
     exec tmux new-session -s '${session_name}' -c \"\$STEP_DIR\" \"${grok_cmd}\"
@@ -1877,9 +2157,9 @@ cmd_shell() {
   ensure_vm_running
   local role="${1:-coord}"
   case "$role" in
-    coord|agy-coord) vm_tty_user agy-coord "exec bash -l" ;;
-    exec|agy-exec)   vm_tty_user agy-exec "exec bash -l" ;;
-    admin|root)      exec limactl shell --tty "$VM_NAME" ;;
+    coord|agy-coord) vm_tty_user agy-coord "export GIT_PAGER=cat LESS=-FRX; exec bash -l" ;;
+    exec|agy-exec)   vm_tty_user agy-exec "export GIT_PAGER=cat LESS=-FRX; exec bash -l" ;;
+    admin|root)      exec limactl shell --tty "$VM_NAME" env GIT_PAGER=cat LESS=-FRX bash -l ;;
     *) echo "Использование: agy-vm shell [coord|exec|admin]" >&2; exit 1 ;;
   esac
 }
@@ -2021,7 +2301,8 @@ usage() {
 
   agy-vm start                                                  Запустить VM (остановив фоновый lima 'docker')
   agy-vm stop                                                   Остановить VM
-  agy-vm status                                                 Статус VM, памяти, Docker, авторизации и tmux
+  agy-vm status [--gc]                                          Статус VM, памяти/zram, Docker, авторизации и tmux (--gc: очистка сирот)
+  agy-vm gc [coord|exec|both] [--dry-run]                       Погасить сиротские agy --remote-control и простаивающие демоны Gradle
   agy-vm stats                                                  Снимок CPU/RAM (Mac + VM), PSI, top-15 RSS и docker stats
   agy-vm top                                                    Мониторинг VM в реальном времени (btop)
   agy-vm auth <coord|exec>                                      Интерактивный вход в gh (PAT) и agy (OAuth)
@@ -2055,6 +2336,7 @@ case "$SUBCMD" in
   start)                     cmd_start "$@" ;;
   stop)                      cmd_stop "$@" ;;
   status)                    cmd_status "$@" ;;
+  gc)                        cmd_gc "$@" ;;
   stats)                     cmd_stats "$@" ;;
   top)                       cmd_top "$@" ;;
   init)                      cmd_init "$@" ;;

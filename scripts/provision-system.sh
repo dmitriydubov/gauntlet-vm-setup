@@ -187,17 +187,40 @@ options edns0 trust-ad timeout:1 attempts:2
 EOF
 chmod 0644 /etc/resolv.conf
 
-echo "==> [2/7] Installing base system packages, OpenJDK 21 + 25, Playwright Chromium deps, bubblewrap, poppler-utils, python3, tmux, headless keyring"
+echo "==> [2/7] Installing base system packages, zram swap (lz4), OpenJDK 21 + 25, Playwright Chromium deps, bubblewrap, poppler-utils, python3, tmux, headless keyring"
 apt-get update -qq
+EXTRA_KMOD_PKGS=()
+if apt-cache show "linux-modules-extra-$(uname -r)" >/dev/null 2>&1; then
+  EXTRA_KMOD_PKGS+=("linux-modules-extra-$(uname -r)")
+fi
+while IFS= read -r _kpkg; do
+  _epkg="${_kpkg/#linux-image-/linux-modules-extra-}"
+  if [ -n "$_epkg" ] && apt-cache show "$_epkg" >/dev/null 2>&1; then
+    EXTRA_KMOD_PKGS+=("$_epkg")
+  fi
+done < <(dpkg-query -W -f='${Package}\n' 'linux-image-[0-9]*-generic' 2>/dev/null || true)
+
 apt-get install -y -qq \
   ca-certificates curl wget gnupg lsb-release apt-transport-https \
   git tmux jq btop bubblewrap ripgrep unzip zip xz-utils tar file procps psmisc lsof \
+  systemd-zram-generator "${EXTRA_KMOD_PKGS[@]}" \
   openjdk-21-jdk openjdk-25-jdk-headless java-common poppler-utils \
   python3 python3-venv python3-pip python3-secretstorage python3-cryptography python3-gi \
   dbus-user-session gnome-keyring libsecret-1-0 libsecret-tools \
   libnspr4 libnss3 libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 libdrm2 libdbus-1-3 \
   libxkbcommon0 libatspi2.0-0t64 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
   libgbm1 libcairo2 libpango-1.0-0 libasound2t64 fonts-liberation fonts-noto-color-emoji
+
+cat <<'EOF' > /etc/systemd/zram-generator.conf
+[zram0]
+zram-size = min(ram / 2, 6144)
+compression-algorithm = lz4
+swap-priority = 100
+EOF
+modprobe zram || true
+systemctl daemon-reload
+systemctl start dev-zram0.swap
+swapon --show
 
 update-java-alternatives --set java-1.21.0-openjdk-arm64 || true
 
@@ -233,7 +256,8 @@ apt-get install -y -qq \
   gh nodejs
 
 mkdir -p /etc/docker
-cat <<'EOF' > /etc/docker/daemon.json
+DAEMON_TMP="$(mktemp /tmp/docker-daemon.XXXXXX.json)"
+cat <<'EOF' > "$DAEMON_TMP"
 {
   "exec-opts": ["native.cgroupdriver=systemd"],
   "log-driver": "json-file",
@@ -243,8 +267,14 @@ cat <<'EOF' > /etc/docker/daemon.json
   }
 }
 EOF
-systemctl enable --now docker
-systemctl restart docker
+if [ ! -f /etc/docker/daemon.json ] || ! cmp -s "$DAEMON_TMP" /etc/docker/daemon.json; then
+  install -m 0644 "$DAEMON_TMP" /etc/docker/daemon.json
+  systemctl enable --now docker
+  systemctl restart docker
+elif ! systemctl is-active --quiet docker; then
+  systemctl enable --now docker
+fi
+rm -f "$DAEMON_TMP"
 
 CGROUP_DRIVER="$(docker info --format '{{.CgroupDriver}}')"
 echo "Docker CgroupDriver=${CGROUP_DRIVER}"
@@ -423,7 +453,10 @@ if os.path.exists(claude_path):
     with open(claude_path, "r", encoding="utf-8") as f:
         ccfg = json.load(f)
     cenv = ccfg.setdefault("env", {})
+    cenv.pop("GAUNTLET_GRADLE_ARGS", None)
     cenv["DISABLE_AUTOUPDATER"] = "1"
+    cenv["BASH_DEFAULT_TIMEOUT_MS"] = "600000"
+    cenv["BASH_MAX_TIMEOUT_MS"] = "5400000"
     raw_callow = ccfg.setdefault("permissions", {}).setdefault("allow", [])
     callow = []
     for item in raw_callow:

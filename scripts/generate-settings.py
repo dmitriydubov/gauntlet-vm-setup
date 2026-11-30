@@ -560,7 +560,10 @@ def main() -> None:
     claude_deny = build_claude_deny(home)
     claude_cfg = dict(claude_existing)
     claude_env = dict(claude_existing.get("env") or {})
+    claude_env.pop("GAUNTLET_GRADLE_ARGS", None)
     claude_env["DISABLE_AUTOUPDATER"] = "1"
+    claude_env["BASH_DEFAULT_TIMEOUT_MS"] = "600000"
+    claude_env["BASH_MAX_TIMEOUT_MS"] = "5400000"
     claude_cfg["env"] = claude_env
     claude_cfg["permissions"] = {"allow": claude_allow, "deny": claude_deny}
     write_json_0600(claude_path, claude_cfg)
