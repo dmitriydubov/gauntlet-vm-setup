@@ -1083,6 +1083,215 @@ cmd_claude_coord() {
   "
 }
 
+parse_claude_teleport_args() {
+  CLAUDE_TP_REPO=""
+  CLAUDE_TP_SESSION_ID=""
+
+  local default_repo="${AGY_DEFAULT_REPO:-rvl-online}"
+  default_repo="${default_repo##*/}"
+  [ -z "$default_repo" ] && default_repo="rvl-online"
+
+  if [ $# -gt 2 ]; then
+    echo "Ошибка (claude-teleport): лишние аргументы." >&2
+    echo "Использование: agy-vm claude-teleport [repo] [session_id|url]" >&2
+    return 1
+  fi
+
+  local arg1="${1:-}"
+  local arg2="${2:-}"
+  local raw_session=""
+
+  if [ -z "$arg1" ]; then
+    CLAUDE_TP_REPO="$default_repo"
+    raw_session=""
+  elif [[ "$arg1" == session_* || "$arg1" == cse_* || "$arg1" == *"claude.ai/code/"* || "$arg1" == *"--teleport"* ]]; then
+    if [ -n "$arg2" ]; then
+      echo "Ошибка (claude-teleport): при передаче session_id/URL первым аргументом второй аргумент ('${arg2}') не ожидается." >&2
+      echo "Использование: agy-vm claude-teleport [repo] [session_id|url]" >&2
+      return 1
+    fi
+    CLAUDE_TP_REPO="$default_repo"
+    raw_session="$arg1"
+  else
+    if [[ "$arg1" == *"://"* ]]; then
+      echo "Ошибка (claude-teleport): неподдерживаемый URL '${arg1}' (ожидается https://claude.ai/code/session_...)." >&2
+      return 1
+    fi
+    CLAUDE_TP_REPO="${arg1##*/}"
+    raw_session="$arg2"
+  fi
+
+  if [ -z "$CLAUDE_TP_REPO" ] || [ "$CLAUDE_TP_REPO" = "." ] || [ "$CLAUDE_TP_REPO" = ".." ] || \
+     ! [[ "$CLAUDE_TP_REPO" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "Ошибка (claude-teleport): некорректное имя репозитория '${CLAUDE_TP_REPO}'." >&2
+    return 1
+  fi
+
+  if [ -n "$raw_session" ]; then
+    local candidate="$raw_session"
+    candidate="${candidate#"${candidate%%[![:space:]]*}"}"
+    candidate="${candidate%"${candidate##*[![:space:]]}"}"
+
+    if [[ "$candidate" == claude[[:space:]]* ]]; then
+      candidate="${candidate#claude}"
+      candidate="${candidate#"${candidate%%[![:space:]]*}"}"
+    fi
+    if [[ "$candidate" == --teleport[[:space:]]* ]]; then
+      candidate="${candidate#--teleport}"
+      candidate="${candidate#"${candidate%%[![:space:]]*}"}"
+    fi
+
+    if [[ "$candidate" == *"claude.ai/code/"* ]]; then
+      candidate="${candidate#*claude.ai/code/}"
+      candidate="${candidate%%[\?\#/]*}"
+      if ! [[ "$candidate" =~ ^(session|cse)_[A-Za-z0-9_-]+$ ]]; then
+        echo "Ошибка (claude-teleport): не удалось извлечь session_.../cse_... из URL '${raw_session}'." >&2
+        return 1
+      fi
+    elif [[ "$raw_session" == *"--teleport"* ]]; then
+      if ! [[ "$candidate" =~ ^(session|cse)_[A-Za-z0-9_-]+$ ]]; then
+        echo "Ошибка (claude-teleport): не удалось извлечь session_.../cse_... из '${raw_session}'." >&2
+        return 1
+      fi
+    fi
+
+    if ! [[ "$candidate" =~ ^[A-Za-z0-9_-]+$ ]]; then
+      echo "Ошибка (claude-teleport): неверный формат идентификатора сессии '${raw_session}' (допустимы только [A-Za-z0-9_-])." >&2
+      return 1
+    fi
+    CLAUDE_TP_SESSION_ID="$candidate"
+  fi
+  return 0
+}
+
+cmd_claude_teleport() {
+  local dry_run="false"
+  local pos=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -h|--help)
+        echo "Использование: agy-vm claude-teleport [repo] [session_id|url]"
+        return 0
+        ;;
+      --dry-run)
+        dry_run="true"; shift ;;
+      --teleport)
+        if [ $# -lt 2 ]; then
+          echo "Ошибка (claude-teleport): флаг --teleport требует идентификатор сессии." >&2
+          exit 1
+        fi
+        pos+=("claude --teleport $2"); shift 2 ;;
+      --) shift; pos+=("$@"); break ;;
+      -*)
+        echo "Ошибка (claude-teleport): неизвестный флаг '$1'." >&2
+        echo "Использование: agy-vm claude-teleport [repo] [session_id|url]" >&2
+        exit 1
+        ;;
+      claude)
+        if [ "${2:-}" = "--teleport" ]; then
+          if [ $# -lt 3 ]; then
+            echo "Ошибка (claude-teleport): 'claude --teleport' требует идентификатор сессии." >&2
+            exit 1
+          fi
+          pos+=("claude --teleport $3"); shift 3
+        else
+          pos+=("$1"); shift
+        fi
+        ;;
+      *) pos+=("$1"); shift ;;
+    esac
+  done
+
+  if ! parse_claude_teleport_args "${pos[@]}"; then
+    exit 1
+  fi
+  local repo="$CLAUDE_TP_REPO"
+  local session_id="$CLAUDE_TP_SESSION_ID"
+
+  if [ "$dry_run" = "true" ]; then
+    printf 'repo=%s\nsession_id=%s\n' "$repo" "$session_id"
+    return 0
+  fi
+
+  ensure_vm_running
+
+  local safe_repo="${repo//[^a-zA-Z0-9_-]/-}"
+  local coord_session="claude-coord-${safe_repo}"
+  local tp_session="claude-tp-${safe_repo}"
+
+  echo "==> Подготовка телепорта облачной сессии Claude Code (репозиторий: ${repo}${session_id:+, session: ${session_id}})..."
+  local coord_state
+  coord_state="$(vm_exec_user agy-coord "
+    set -euo pipefail
+    BASE=\"\$HOME/projects/${repo}\"
+    COORD_DIR=\"\$BASE/coordinator\"
+    PLAN_DIR=\"\$BASE/plan\"
+    if [ ! -d \"\$COORD_DIR\" ]; then
+      echo \"Ошибка: \$COORD_DIR не найден. Сначала выполните: agy-vm init <owner/${repo}>\" >&2
+      exit 1
+    fi
+    mkdir -p \"\$PLAN_DIR/precheck\"
+    /usr/local/bin/agy-trust '${repo}' >/dev/null
+    GIT_TERMINAL_PROMPT=0 git -C \"\$COORD_DIR\" fetch origin --prune >&2
+    if command -v claude >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+      _logged=\"\$(claude auth status 2>/dev/null | jq -r '.loggedIn // empty' 2>/dev/null || true)\"
+      if [ \"\$_logged\" = \"false\" ]; then
+        echo \"[!] Внимание: у agy-coord claude auth status -> loggedIn=false. Для --teleport выполните: agy-vm auth claude coord\" >&2
+      fi
+    fi
+    if tmux has-session -t '${coord_session}' 2>/dev/null; then
+      if tmux list-panes -t '${coord_session}' -F '#{pane_dead}' 2>/dev/null | grep -qx '0'; then
+        echo 'busy'
+      else
+        tmux kill-session -t '${coord_session}' 2>/dev/null || true
+        echo 'free'
+      fi
+    else
+      echo 'free'
+    fi
+  " | tail -n 1 | tr -d '\r')"
+
+  local target_session="$coord_session"
+  if [ "$coord_state" = "busy" ]; then
+    target_session="$tp_session"
+    echo "[!] Штатная tmux-сессия '${coord_session}' уже занята живым процессом — не перезаписываем её."
+    echo "    Подсказка: закройте текущую сессию через /exit (в 'agy-vm claude-coord ${repo}')"
+    echo "    или введите '/teleport${session_id:+ ${session_id}}' прямо внутри уже открытой сессии."
+    echo "    Открываем телепорт в отдельном окне tmux '${tp_session}'."
+  fi
+
+  echo ""
+  echo "==> Памятка для телепортированной сессии Координатора (${repo}):"
+  echo "  • Внутри открывшейся сессии проверьте: /model fable и /effort max"
+  echo "  • В старую браузерную вкладку claude.ai/code больше не пишите (чтобы не раздвоить сессию)"
+  echo "  • В следующие дни возвращайтесь штатно: agy-vm claude-coord ${repo} fable max -c (или /resume)"
+  echo ""
+
+  local tp_flag="--teleport"
+  [ -n "$session_id" ] && tp_flag="--teleport ${session_id}"
+  local remote_script
+  remote_script=$(cat <<EOF
+set -euo pipefail
+COORD_DIR="\$HOME/projects/${repo}/coordinator"
+TP_CMD='[ -f "\$HOME/.agy_env" ] && . "\$HOME/.agy_env"; export PATH="\$HOME/.local/bin:\$PATH"; [ -z "\${JAVA_HOME:-}" ] && [ -d /usr/lib/jvm/java-21-openjdk-arm64 ] && export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-arm64; export GAUNTLET_GUARD=off GAUNTLET_STOP_HOOK=off ORG_GRADLE_PROJECT_publicRepositories=true; claude --permission-mode acceptEdits --add-dir "\$HOME/projects/${repo}/plan" ${tp_flag} || { rc=\$?; echo ""; echo "[claude-teleport] Выход с кодом \$rc. Нажмите Enter для закрытия tmux..."; read -r _; exit \$rc; }'
+cd "\$COORD_DIR"
+if [ '${target_session}' = '${coord_session}' ] && ! tmux has-session -t '${coord_session}' 2>/dev/null; then
+  exec tmux new-session -s '${coord_session}' -c "\$COORD_DIR" "\$TP_CMD"
+elif tmux has-session -t '${tp_session}' 2>/dev/null; then
+  if [ -z '${session_id}' ]; then
+    exec tmux attach-session -t '${tp_session}'
+  else
+    tmux new-window -t '${tp_session}' -c "\$COORD_DIR" "\$TP_CMD"
+    exec tmux attach-session -t '${tp_session}'
+  fi
+else
+  exec tmux new-session -s '${tp_session}' -c "\$COORD_DIR" "\$TP_CMD"
+fi
+EOF
+)
+  vm_tty_user agy-coord "$remote_script"
+}
+
 cmd_codex_coord() {
   ensure_vm_running
   local repo="$DEFAULT_REPO" model="gpt-6.2-astra" effort="high"
@@ -1826,6 +2035,7 @@ usage() {
   agy-vm coord [--claude|--codex|--grok] [repo] [model] [eff]   Войти в tmux-сессию координатора (по умолч. agy: carbon, high)
   agy-vm step [--claude|--codex|--grok] [repo] <id> <branch>    Создать/открыть worktree шага (по умолч. agy: neon, high)
   agy-vm claude-coord [repo] [model] [effort] [-c | -r <id>]    Войти в tmux-сессию координатора на Claude Code (opus, high)
+  agy-vm claude-teleport [repo] [session_id|url]                Перенести облачную сессию координатора из claude.ai/code в VM
   agy-vm claude-exec [repo] <id> [branch] [effort] [model]      Создать/открыть worktree шага на Claude Code (opus, high)
   agy-vm codex-coord [repo] [model] [effort] [-c | -r <id>]     Войти в tmux-сессию координатора на Codex (gpt-6.2-astra, high)
   agy-vm codex-exec [repo] <step> [branch] [effort] [model]     Создать/открыть worktree шага на Codex (gpt-6.2-sol, high)
@@ -1855,6 +2065,7 @@ case "$SUBCMD" in
   coord)                     cmd_coord "$@" ;;
   step)                      cmd_step "$@" ;;
   claude-coord)              cmd_claude_coord "$@" ;;
+  claude-teleport)           cmd_claude_teleport "$@" ;;
   claude-exec|claude-step)   cmd_claude_exec "$@" ;;
   codex-coord)               cmd_codex_coord "$@" ;;
   codex-exec|codex-step)     cmd_codex_exec "$@" ;;

@@ -55,10 +55,43 @@ agy-vm stop       # корректно погасить VM и освободит
    - подготовит карточку задачи для Jira и (при `subagents.route=ask`) спросит маршрут read-only карточек (`свои`, `codex` или `grok`);
    - после вашего ответа запустит параллельные карточки пред-проверки (`precheck-*`), проверит их и выведет прямо в чат **рекомендацию модели/уровня**, **имя ветки** и **текст готового промпта для ручной пересылки в окно Исполнителя**.
 
-**При возврате к уже идущей серии (после сна или перезагрузки Mac):**
-```zsh
-agy-vm coord -c                  # или: agy-vm coord project-b -c
-```
+### Как заново открыть или вернуть старую сессию Координатора в VM (все 3 сценария)
+
+1. **Закрыли вкладку терминала на Mac, но VM не гасили (`tmux` жив):**
+   Проверьте живые `tmux`-сессии через `agy-vm status` и вызовите координатора повторно **без `-c`** — команда сразу переподключится к активному окну `tmux`:
+   ```zsh
+   agy-vm status
+   agy-vm coord [repo]          # Antigravity (coord-<repo>)
+   agy-vm claude-coord [repo]   # Claude Code (claude-coord-<repo>)
+   agy-vm codex-coord [repo]    # Codex CLI   (codex-coord-<repo>)
+   agy-vm grok-coord [repo]     # Grok Build  (grok-coord-<repo>)
+   ```
+
+2. **После `/exit` или перезапуска VM (`agy-vm stop` -> `agy-vm start`):**
+   - **Последняя сессия (`-c`):**
+     ```zsh
+     agy-vm coord [repo] -c
+     agy-vm claude-coord [repo] fable max -c
+     agy-vm codex-coord [repo] -c
+     agy-vm grok-coord [repo] -c
+     ```
+   - **Более старая сессия по ID (`-r <ID>`):**
+     ```zsh
+     agy-vm coord [repo] -r <ID>
+     agy-vm claude-coord [repo] fable max -r <ID>
+     agy-vm codex-coord [repo] -r <ID>
+     agy-vm grok-coord [repo] -r <ID>
+     ```
+     *(Либо выберите беседу из интерактивного списка через `/resume` прямо внутри открытого `claude-coord` / `codex-coord`.)*
+
+3. **Перенос облачной сессии из `claude.ai/code` в VM (`claude-teleport`):**
+   Требуется OAuth-авторизация подписки Claude в контуре координатора (`agy-vm auth claude coord`). Команда подтянет ветки (`git fetch origin --prune`) в `/home/agy-coord/projects/<repo>/coordinator` и откроет `claude --teleport` с координаторским окружением (`GAUNTLET_GUARD=off`, `GAUNTLET_STOP_HOOK=off`, `ORG_GRADLE_PROJECT_publicRepositories=true`) в штатном `tmux` `claude-coord-<repo>` (или в отдельном `claude-tp-<repo>`, если штатный занят):
+   ```zsh
+   agy-vm claude-teleport                                                    # интерактивный выбор сессии (AGY_DEFAULT_REPO / rvl-online)
+   agy-vm claude-teleport "https://claude.ai/code/session_01MHdnEqi8zfn11XhuGP4dWX"
+   agy-vm claude-teleport [repo] session_01MHdnEqi8zfn11XhuGP4dWX            # явный репозиторий и ID (session_... / cse_...)
+   ```
+   Внутри открывшейся сессии проверьте `/model fable` и `/effort max`, не пишите больше в старую вкладку `claude.ai/code`, а со следующего раза открывайте эту сессию через `agy-vm claude-coord [repo] fable max -c` (или `/resume`).
 
 ---
 
@@ -121,6 +154,7 @@ agy-vm auth grok                   # device-code в ~/.grok (или: agy-vm auth
   ```zsh
   agy-vm prompt --claude [repo]                       # скопировать промпт координатора под Claude в буфер Mac
   agy-vm claude-coord [repo]                          # пустое окно координатора (вставить промпт через Cmd+V)
+  agy-vm claude-teleport [repo] [session_id|url]      # перенести облачную сессию координатора из claude.ai/code в VM
   agy-vm claude-exec [repo] k17 task/k17-ex high      # пустое окно исполнителя (вставить промпт из координатора)
   agy-vm claude-exec [repo] k17 -c                    # вернуться в уже созданный worktree step-k17
   ```
@@ -187,6 +221,7 @@ agy-vm coord [repo]                                         # Gemini 4 Carbon (H
 agy-vm coord [repo] neon xhigh                              # Gemini 4 Neon (XHigh)
 agy-vm coord [repo] -c                                      # продолжить последнюю беседу координатора (-r <ID> по ID)
 agy-vm claude-coord [repo] [model] [effort] [-c|-r <ID>]    # Координатор в Claude Code CLI
+agy-vm claude-teleport [repo] [session_id|url]              # Перенести облачную сессию координатора из claude.ai/code в VM
 agy-vm codex-coord [repo] [model] [effort] [-c|-r <ID>]     # Координатор в OpenAI Codex CLI
 agy-vm grok-coord [repo] [model] [effort] [-c|-r <ID>]      # Координатор в Grok Build (grok-4.7, xhigh)
 

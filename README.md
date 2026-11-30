@@ -66,11 +66,14 @@ agy-vm coord rvl-online             # Gemini 4 Carbon, High
 agy-vm coord medius carbon high     # координатор для medius
 agy-vm coord medsi-integration      # координатор для medsi-integration
 agy-vm coord quorum-code neon xhigh # координатор для quorum-code на Gemini 4 Neon (XHigh)
-
-# Возобновление беседы после перезагрузки VM (если tmux-сессия была закрыта):
-agy-vm coord <repo> -c              # последняя беседа
-agy-vm coord <repo> -r <CONV_ID>    # конкретная беседа по ID
 ```
+
+#### Как заново открыть или вернуть старую сессию Координатора в VM (все 3 сценария)
+1. **Закрыли вкладку терминала на Mac, но VM не гасили (`tmux` жив):** проверьте сессии через `agy-vm status` и вызовите координатора повторно без `-c` (`agy-vm coord [repo]`, `agy-vm claude-coord [repo]`, `agy-vm codex-coord [repo]`, `agy-vm grok-coord [repo]`).
+2. **После `/exit` или перезапуска VM:**
+   - последняя сессия (`-c`): `agy-vm coord [repo] -c`, `agy-vm claude-coord [repo] fable max -c`, `agy-vm codex-coord [repo] -c`, `agy-vm grok-coord [repo] -c`;
+   - более старая сессия по ID (`-r <ID>`): `agy-vm coord [repo] -r <ID>`, `agy-vm claude-coord [repo] fable max -r <ID>` (или выбор из списка через `/resume` внутри открытого `claude-coord` / `codex-coord`).
+3. **Перенос облачной сессии из `claude.ai/code` в VM:** `agy-vm claude-teleport [repo] [session_id|url]` (требуется OAuth-авторизация `agy-vm auth claude coord`; после переноса проверить `/model fable` и `/effort max`, в старую браузерную вкладку больше не писать; со следующего раза сессия открывается штатно через `agy-vm claude-coord [repo] fable max -c`).
 
 ### Открытие и возврат в рабочий шаг исполнителя (`agy-exec`, в `tmux` + `--remote-control`)
 > **Правило пустого старта:** `agy-vm step`, `agy-vm claude-exec` и `agy-vm codex-exec` для любого репозитория **всегда** открывают чистую интерактивную сессию с пустым полем ввода (без передачи промпта аргументом CLI и без `$(cat ...)` — контуры `agy-coord` и `agy-exec` изолированы правами `0700`). Координатор выводит готовый промпт шага целиком одним блоком кода в чат — скопируйте его и вставьте вручную в открывшееся окно исполнителя.
@@ -134,6 +137,7 @@ agy-vm auth claude [coord|exec|both] [--console]  # авторизация ре�
 agy-vm auth grok [coord|exec|both] [--key]        # авторизация Grok Build (по умолч. both; grok login в ~/.grok или --key в keyring)
 agy-vm auth codex [coord|exec|both] [--key]       # авторизация OpenAI Codex CLI (--device-auth или --key через stdin)
 agy-vm claude-coord [repo] [model] [effort]       # сессия координатора на Claude Code (по умолч. opus, high)
+agy-vm claude-teleport [repo] [session_id|url]    # перенос облачной сессии координатора из claude.ai/code в VM
 agy-vm claude-exec [repo] <id> [branch] [effort]  # сессия исполнителя в step-<id> на Claude Code (по умолч. opus, high)
 agy-vm codex-coord [repo] [model] [effort] [-c|-r <id>]          # координатор на Codex (gpt-6.2-astra, high; или agy-vm coord --codex ...)
 agy-vm codex-exec [repo] <step> [branch] [effort] [model] [-c|-r <id>] # исполнитель на Codex (gpt-6.2-sol, high; или agy-vm step --codex ...)
