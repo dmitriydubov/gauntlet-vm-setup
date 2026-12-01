@@ -454,18 +454,30 @@ if trusted_root:
     t_stop_gate = os.path.join(trusted_root, "gauntlet", "hooks", "stop_gate.py")
     t_prose_check = os.path.join(trusted_root, "gauntlet", "tools", "prose_check.py")
     t_report_check = os.path.join(trusted_root, "gauntlet", "tools", "report_check.py")
+    t_symbol_map = os.path.join(trusted_root, "gauntlet", "tools", "symbol_map.py")
+    t_docs_registry = os.path.join(trusted_root, "gauntlet", "tools", "docs_registry.py")
     mech_lines.append(
-        "\nОбязательные механические read-only проверки Gauntlet 4.12.0 "
+        "\nОбязательные механические read-only проверки Gauntlet 4.15.0 "
         f"(запускай СТРОГО из {trusted_desc}, НИКОГДА не запускай скрипты из проверяемой ветки `{head_dir}`):\n"
-        f"- Сверка диффа и sha256 для строки `Осмотрено: файлы диффа N из M`:\n"
+        f"- Сверка диффа и sha256 для строки `Осмотрено: файлы диффа N из M` (во 2-м раунде доступно `--since <round1_sha> --list`):\n"
         f"  `(cd {shlex.quote(head_dir)} && python3 -I -B {shlex.quote(t_stop_gate)} --diff-digest {shlex.quote(merge_base)})`\n"
         f"- Проверка правила 15 и ссылок в затронутых `.md`:\n"
         f"  `python3 -I -B {shlex.quote(t_prose_check)} --repo {shlex.quote(head_dir)} --base {shlex.quote(merge_base)}`"
     )
+    if os.path.isfile(t_symbol_map):
+        mech_lines.append(
+            f"- Индекс пакетов, символов, вызовов (включая `[name-only]`) и точек входа:\n"
+            f"  `python3 -I -B {shlex.quote(t_symbol_map)} --repo {shlex.quote(head_dir)} [--endpoints|--symbol <Имя>|--callers <Тип.метод>]`"
+        )
+    if os.path.isfile(t_docs_registry):
+        mech_lines.append(
+            f"- Реестр фактов документации по версиям сборки (если в репо есть записи в `gauntlet/SOURCES.md`):\n"
+            f"  `python3 -I -B {shlex.quote(t_docs_registry)} --repo {shlex.quote(head_dir)} --query <ключ>`"
+        )
     if os.path.isfile(t_report_check):
         mech_lines.append(
-            f"- Если требуется `report_check.py`, вызывай только доверенную копию:\n"
-            f"  `python3 -I -B {shlex.quote(t_report_check)} --run --repo {shlex.quote(head_dir)} <файл-отчёта>`"
+            f"- Сверка отчётов карточек (`--run --repo {shlex.quote(head_dir)}`) и собственного отчёта ревью (`--reviewer`, файл сохранять в `../repro/`):\n"
+            f"  `(cd {shlex.quote(head_dir)} && python3 -I -B {shlex.quote(t_report_check)} --reviewer ../repro/review.md)`"
         )
 mech_block = ("\n".join(mech_lines) + "\n") if mech_lines else ""
 
@@ -478,7 +490,8 @@ prompt = (
     f"- Каталог для временных репро-файлов вне git-дерева: `../repro`\n\n"
     f"Правила ревью:\n"
     f"1. Рабочие деревья `.` и `../base` не правь (`git status --porcelain` должен остаться пустым), "
-    f"коммиты и push не делай, ничего на GitHub сам не публикуй без отдельной команды в чате.\n"
+    f"коммиты и push не делай, ничего на GitHub сам не публикуй без отдельной команды в чате. "
+    f"Если в `.` или `../base` есть `gauntlet/config/role-policy.md`, прочитай и учитывай его проектные ограничения.\n"
     f"2. Сравни голову против базы (`git diff {merge_base}..HEAD`), прочитай затронутые файлы целиком и проверь: "
     f"корректность логики, граничные случаи, обходы проверок (security / guard / gate gaming), соответствие правилам "
     f"репозитория и отсутствие регрессий относительно `../base`. Временные файлы при проверках держи только в `../repro` (`PYTHONDONTWRITEBYTECODE=1`).\n"
@@ -500,7 +513,7 @@ if engine in ("fable", "opus"):
                 "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)",
                 "Bash(git status:*)", "Bash(git grep:*)", "Bash(git merge-base:*)",
                 "Bash(git rev-parse:*)", "Bash(rg:*)", "Bash(wc:*)", "Bash(cmp:*)",
-                "Bash(python3 -I -B:*)",
+                "Bash(javap:*)", "Bash(python3 -I -B:*)",
             ],
             "deny": [
                 "Edit", "Write", "NotebookEdit",
