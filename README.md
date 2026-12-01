@@ -109,7 +109,7 @@ agy-vm put --exec rvl-online ~/Downloads/fixture.zip
 ```
 
 ### Независимое внешнее ревью PR из VM (`agy-vm review`)
-Подкоманда `agy-vm review` (реализована в [bin/agy-vm-review](bin/agy-vm-review)) выкачивает голову PR и `merge-base` в изолированные read-only `git worktree` внутри `/home/agy-exec/reviews/<engine>-<repo>-pr<N>/{head,base}`, копирует готовый промпт ревью в буфер обмена Mac и открывает чистую read-only сессию (работает для любого `[owner/]repo` даже без предварительного `agy-vm init`). Если в доверенной базе `../base` есть `gauntlet/hooks/stop_gate.py`, промпт автоматически включает механические проверки Gauntlet `4.12.0` (`--diff-digest`, `prose_check.py`, `report_check.py`) строго из `../base`, не запуская скрипты проверяемой ветки:
+Подкоманда `agy-vm review` (реализована в [bin/agy-vm-review](bin/agy-vm-review)) выкачивает голову PR и `merge-base` в изолированные read-only `git worktree` внутри `/home/agy-exec/reviews/<engine>-<repo>-pr<N>/{head,base}`, копирует готовый промпт ревью в буфер обмена Mac и открывает чистую read-only сессию (работает для любого `[owner/]repo` даже без предварительного `agy-vm init`). Если в доверенной базе `../base` есть `gauntlet/hooks/stop_gate.py`, промпт автоматически включает механические проверки Gauntlet `4.15.0` (`--diff-digest`, `prose_check.py`, `symbol_map.py`, `docs_registry.py`, `report_check.py --reviewer`) строго из `../base`, не запуская скрипты проверяемой ветки:
 
 ```zsh
 # Запустить независимое ревью PR (в открывшемся окне: Cmd+V -> Enter):
