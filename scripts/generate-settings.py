@@ -134,8 +134,10 @@ AGY_COMMON_COMMANDS = [
     "command(jq)",
     "command(python3 -I gauntlet/hooks/report_check.py)",
     "command(python3 -I gauntlet/tools/report_check.py)",
+    "command(python3 -B gauntlet/tools/report_check.py)",
     "command(python3 -I -B gauntlet/tools/report_check.py)",
     "command(python3 gauntlet/tools/report_check.py)",
+    "command(python3 -B \"$(git rev-parse --show-toplevel)/gauntlet/tools/report_check.py\")",
     "command(python3 gauntlet/hooks/stop_gate.py)",
     "command(python3 -B gauntlet/hooks/stop_gate.py)",
     "command(python3 -I -B gauntlet/hooks/stop_gate.py)",
@@ -162,6 +164,8 @@ AGY_COMMON_COMMANDS = [
 
 AGY_COORD_EXTRA_ALLOW = [
     "command(agy -p)",
+    "command(python3 -I gauntlet/adapters/antigravity/agy_hooks.py)",
+    "command(env -u GAUNTLET_GUARD python3 -I gauntlet/adapters/antigravity/agy_hooks.py)",
     "command(python3 -I gauntlet/adapters/antigravity/agy_card_check.py)",
     "command(/usr/local/bin/agy-card-check)",
 ]
@@ -217,8 +221,10 @@ CLAUDE_COMMON_COMMANDS = [
     "Bash(python3 *)",
     "Bash(python3 -I gauntlet/hooks/report_check.py:*)",
     "Bash(python3 -I gauntlet/tools/report_check.py:*)",
+    "Bash(python3 -B gauntlet/tools/report_check.py:*)",
     "Bash(python3 -I -B gauntlet/tools/report_check.py:*)",
     "Bash(python3 gauntlet/tools/report_check.py:*)",
+    "Bash(python3 -B \"$(git rev-parse --show-toplevel)/gauntlet/tools/report_check.py\":*)",
     "Bash(python3 gauntlet/hooks/stop_gate.py:*)",
     "Bash(python3 -B \"$(git rev-parse --show-toplevel)/gauntlet/hooks/stop_gate.py\":*)",
     "Bash(python3 gauntlet/tools/prose_check.py:*)",
@@ -246,6 +252,8 @@ CLAUDE_COMMON_COMMANDS = [
 
 CLAUDE_COORD_EXTRA_ALLOW = [
     "Bash(agy -p:*)",
+    "Bash(python3 -I gauntlet/adapters/antigravity/agy_hooks.py:*)",
+    "Bash(env -u GAUNTLET_GUARD python3 -I gauntlet/adapters/antigravity/agy_hooks.py:*)",
     "Bash(python3 -I gauntlet/adapters/antigravity/agy_card_check.py:*)",
     "Bash(/usr/local/bin/agy-card-check:*)",
 ]
@@ -308,31 +316,15 @@ def load_json_if_exists(path: str) -> dict:
     return {}
 
 
+NON_PATH_ACTIONS = frozenset({"command", "mcp", "read_url"})
+PERMISSION_RULE_RE = re.compile(r"^([a-z_]+)\((.*)\)$", re.S)
+
+
 def build_agy_deny(home: str) -> list[str]:
-    rules = [
-        "write_file(gauntlet/)",
-        "write_file(.claude/)",
-        "write_file(.agents/)",
-        "write_file(.gemini/)",
-        "write_file(.grok/)",
-        "write_file(.codex/)",
-        "write_file(.qwen/)",
-        "write_file(.kimi-code/)",
-        "write_file(CLAUDE.md)",
-        "write_file(GEMINI.md)",
-        "write_file(QWEN.md)",
-        "write_file(AGENTS.md)",
-        "write_file(AGENTS.override.md)",
-        "write_file(.qwenignore)",
-        "write_file(.agentignore)",
-        "write_file(.aiignore)",
-        "write_file(.mcp.json)",
-        "write_file(.github/workflows/gauntlet.yml)",
-        "write_file(.github/workflows/gauntlet-kit.yml)",
-        "write_file(CODEOWNERS)",
-        "write_file(.github/CODEOWNERS)",
-        "write_file(.gitlab/CODEOWNERS)",
-        "write_file(.git/)",
+    """User-level ~/.gemini/antigravity-cli/settings.json holds only home-level absolute path rules and commands.
+    Per-worktree <REPO>/... deny rules are generated per copy via `agy_hooks.py settings --repo <copy>` and passed
+    with `--settings <outside-repo>/<copy>.settings.json` on every `agy` launch (Gauntlet 4.17.0, decision 2.11)."""
+    rules: list[str] = [
         f"write_file({home}/.gemini/)",
         f"write_file({home}/.agents/)",
         f"write_file({home}/.claude/)",
@@ -345,6 +337,7 @@ def build_agy_deny(home: str) -> list[str]:
         f"write_file({home}/.gradle/init.gradle)",
         f"write_file({home}/.gradle/init.gradle.kts)",
         f"write_file({home}/.gradle/init.d/)",
+        f"write_file({home}/.env)",
     ]
     rules.extend(f"command({c})" for c in DENY_GIT_GH_CMDS)
     return rules
@@ -525,7 +518,17 @@ def configure_host_mac(home: str) -> None:
         rule = f"read_url({d})"
         if rule not in allow:
             allow.append(rule)
-    deny: list[str] = list(existing_perms.get("deny", []))
+    deny: list[str] = []
+    for raw_rule in existing_perms.get("deny", []):
+        if not isinstance(raw_rule, str):
+            continue
+        m = PERMISSION_RULE_RE.match(raw_rule)
+        if not m:
+            continue
+        act, tgt = m.group(1), m.group(2)
+        if act in NON_PATH_ACTIONS or (tgt and os.path.isabs(tgt) and not tgt.startswith("~") and "<" not in tgt and ">" not in tgt):
+            if raw_rule not in deny:
+                deny.append(raw_rule)
 
     agy_cfg = dict(agy_existing)
     agy_cfg["$schema"] = "https://antigravity.google/schemas/v1/settings.json"
@@ -567,7 +570,7 @@ def main() -> None:
     projects_root = os.path.join(home, "projects")
     os.makedirs(projects_root, mode=0o755, exist_ok=True)
 
-    # 1. Antigravity settings.json (VM contour: always-proceed + full deny list)
+    # 1. Antigravity settings.json (VM contour: always-proceed + strictly absolute deny list)
     agy_path = os.path.join(home, ".gemini", "antigravity-cli", "settings.json")
     agy_existing = load_json_if_exists(agy_path)
 
@@ -594,7 +597,10 @@ def main() -> None:
     agy_cfg["agentMode"] = "accept-edits"
     agy_cfg["toolPermission"] = "always-proceed"
     agy_cfg["enableTerminalSandbox"] = False
-    agy_cfg["allowNonWorkspaceAccess"] = False
+    if role == "exec":
+        agy_cfg["allowNonWorkspaceAccess"] = False
+    else:
+        agy_cfg.pop("allowNonWorkspaceAccess", None)
     agy_cfg["model"] = "Gemini 4 Carbon (High)" if role == "coord" else "Gemini 4 Neon (High)"
     agy_cfg.pop("orchestrator", None)
     agy_cfg["permissions"] = {"allow": agy_allow, "deny": agy_deny}

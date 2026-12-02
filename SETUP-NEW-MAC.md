@@ -69,15 +69,15 @@ cd ~/vm-setup
 Скрипт безопасно (и повторно запускаемо без разрушения существующей VM) выполнит:
 1. Проверит наличие `limactl`, `python3` и `agy` на Mac.
 2. Настроит хостовый Mac:
-   - `~/.gemini/antigravity-cli/settings.json` через `scripts/generate-settings.py --host-mac` (`.bak`-копия `0600`, `"toolPermission": "request-review"`, 86 доменов документации без удаления существующих правил);
-   - глобальный `~/.gemini/GEMINI.md` с анти-таймаут правилом 60s (лимит `<= 120` строк за один вызов `write_to_file` / `replace_file_content`, поэтапное дописывание крупных файлов кусками по 60–120 строк).
+   - `~/.gemini/antigravity-cli/settings.json` через `scripts/generate-settings.py --host-mac` (`.bak`-копия `0600`, `"toolPermission": "request-review"`, 86 доменов документации, удаление любых относительных путевых правил из `deny`);
+   - глобальный `~/.gemini/GEMINI.md` с анти-таймаут правилом 60s (лимит `<= 100` строк за один вызов `write_file` / `edit_file`, поэтапное дописывание крупных файлов кусками по 60–100 строк).
 3. Установит постоянный `/Library/LaunchDaemons/com.local.tcpkeepalive.plist` (`net.inet.tcp.keepidle=25000`, `net.inet.tcp.keepintvl=10000`) и сразу применит параметры через `sysctl` (флаг `--skip-keepalive` позволяет пропустить этот шаг).
 4. Создаст симлинк `~/vm-setup/bin/agy-vm -> ~/.local/bin/agy-vm`.
 5. Создаст и запустит VM `agy-gauntlet` из `agy-gauntlet.lima.yaml` (`mounts: []`, `hostLoopback: false`, `forwardAgent: false` — полная изоляция от диска и сети Mac).
 6. Передаст скрипты провижининга в `/usr/local/share/agy-setup` внутри VM и выполнит:
    - `provision-system.sh`: `sysctl` (включая TCP keepalive, `inotify` и отключение немаршрутизируемого IPv6 в `99-gauntlet.conf`), приоритет IPv4 в `/etc/gai.conf`, локальный `agy-ipv4-dns.service` + `options timeout:1 attempts:2` (убирает 4-секундные задержки `AAAA` поверх macOS TUN/VPN), OpenJDK 21 + 25, Node.js 22 LTS + Corepack, Docker Engine (`CgroupDriver=systemd`), `gh`, `btop`, `bubblewrap`, `ripgrep`, `poppler-utils`, `tmux`, `gnome-keyring`, `@xai-official/grok`, `@openai/codex`, изолированных пользователей без `sudo` (`agy-coord`, `agy-exec`, `chmod 0700`) и утилиты `/usr/local/bin/agy-{unlock-keyring,trust,as,card-check}`;
    - `preload-images.sh`: предзагрузка Docker-образов Testcontainers (`postgres`, `rabbitmq`, `ryuk`, `minio`) + проверка `docker pause/unpause` и запуска RabbitMQ на ARM64;
-   - `setup-user.sh coord` и `setup-user.sh exec`: установка нативных `agy` и `claude`, очистка `~/.gradle/gradle.properties` от жёстко зашитых `gauntlet.gherkinShards` / `gauntlet.pitThreads` (параллелизм вычисляется динамически через `host_sizing.py`), генерация конфигов (`"toolPermission": "always-proceed"`, `"agentMode": "accept-edits"`, полный список `permissions.deny`, `"DISABLE_AUTOUPDATER": "1"` и правила `Edit(...)` без устаревших `Write(...)` в `~/.claude/settings.json`) и запись глобального `~/.gemini/GEMINI.md` (`<= 120` строк за вызов) в обоих контурах.
+   - `setup-user.sh coord` и `setup-user.sh exec`: установка нативных `agy` и `claude`, очистка `~/.gradle/gradle.properties` от жёстко зашитых `gauntlet.gherkinShards` / `gauntlet.pitThreads`, генерация пользовательского `~/.gemini/antigravity-cli/settings.json` только с домашними абсолютными правилами (`<HOME>/...`) и `command(...)` без относительных путей (по-копийные `<REPO>/...` правила генерируются вне репо через `agy_hooks.py settings --repo <копия>` и передаются с `--settings`), `"DISABLE_AUTOUPDATER": "1"` и `Edit(...)` в `~/.claude/settings.json`, и запись глобального `~/.gemini/GEMINI.md` (`<= 100` строк за вызов) в обоих контурах.
 
 > Если нужно обновить только настройки хостового Mac и симлинк без провижининга VM:
 > ```zsh
@@ -134,7 +134,7 @@ agy-vm status
 Шлюз CloudCode и многие VPN-туннели/NAT обрывают соединение (`Model unavailable` / `unexpected EOF`), если в течение 60 секунд нет сетевой активности или модель слишком долго генерирует один гигантский вызов инструмента без отправки токенов. Защита настроена на двух уровнях автоматически скриптами `./bootstrap-mac.sh` и `scripts/setup-user.sh`:
 
 ### 6.1. Глобальное правило `~/.gemini/GEMINI.md` (Mac + оба контура VM)
-На хостовом Mac (`./bootstrap-mac.sh`) и внутри VM у `agy-coord` / `agy-exec` (`scripts/setup-user.sh`) записывается `~/.gemini/GEMINI.md` (права `0600`) с лимитом `<= 120` строк на один вызов `write_to_file` / `replace_file_content` и поэтапным дописыванием крупных файлов кусками по 60–120 строк.
+На хостовом Mac (`./bootstrap-mac.sh`) и внутри VM у `agy-coord` / `agy-exec` (`scripts/setup-user.sh`) записывается `~/.gemini/GEMINI.md` (права `0600`) с лимитом `<= 100` строк на один вызов `write_file` / `edit_file` (и `write_to_file` / `replace_file_content` в IDE/SDK) и поэтапным дописыванием крупных файлов кусками по 60–100 строк.
 
 ### 6.2. Постоянный TCP keepalive (VM + macOS `LaunchDaemon`)
 1. **Внутри VM** параметры прописаны постоянно в `/etc/sysctl.d/99-keepalive.conf`:
@@ -201,34 +201,32 @@ export AGY_DEFAULT_REPO="project-a"
 
 Для каждого репозитория `agy-vm init` автоматически:
 - клонирует проект в `agy-coord` (`coordinator`) и `agy-exec` (`main`);
-- прописывает доверие в `agy`, `claude` и точечно в `~/.codex/config.toml` (`agy-trust`);
+- прописывает доверие в `agy`, `claude`, `~/.codex/config.toml` и `~/.grok/trusted_folders.toml` и генерирует вне репозитория `<копия>.settings.json` (`0600`) через `agy_hooks.py settings --repo <копия>` (`agy-trust`);
 - при наличии `gauntlet/hooks/host_sizing.py` генерирует `~/.config/gauntlet/host.properties` (`0600`) в обоих контурах;
-- прогоняет `selftest` / `/hooks` и прогревает кэш зависимостей Gradle;
-- формирует стартовые промпты координатора для `agy`, `claude` и `codex`.
+- прогоняет `agy_hooks.py verify` (или `selftest`), `agy -p '/hooks'` и `agy -p '/permissions' --settings <файл>`, а затем прогревает кэш зависимостей Gradle;
+- формирует стартовые промпты координатора (источник правил — файлы набора, без зашитых дублирующих блоков).
 
 ### Шаг 7.2. Мульти-проектный цикл с пустым окном исполнителя
 
 > [!IMPORTANT]
-> **Правило пустого старта исполнителя:**
+> **Исполнители набора Gauntlet и правило пустого старта:**
+> - В репозиториях с набором Gauntlet исполнителями шагов служат **только Claude Code (`agy-vm claude-exec`) и Antigravity (`agy-vm step`)**; `codex-exec` и `grok-exec` идут без хуков набора (`guard` и `Stop`), адаптер Codex заморожен ревизией `4.18.0`.
 > - Контуры `agy-coord` (где хранятся `plan/plan.md` и `plan/precheck/step-<N>-prompt.md`) и `agy-exec` изолированы правами ОС (`chmod 0700`): исполнитель физически не имеет доступа к файлам координатора.
-> - Команды `agy-vm step`, `agy-vm claude-exec` и `agy-vm codex-exec` для **любого** репозитория (`project-a`, `project-b` и др.) **всегда** открывают чистую интерактивную сессию с пустым полем ввода — передача промпта аргументом CLI (включая `-p`, `--prompt`, `$(cat ...)` или позиционный текст) заблокирована.
-> - Координатор по встроенному правилу `agy-vm prompt` всегда выводит готовый промпт шага **целиком одним блоком кода прямо в чат**. Владелец копирует этот блок и вручную вставляет (`Cmd+V` -> `Enter`) в открывшееся пустое окно исполнителя.
+> - Команды запуска исполнителя **всегда** открывают чистую интерактивную сессию с пустым полем ввода — передача промпта аргументом CLI (включая `-p`, `--prompt`, `$(cat ...)` или позиционный текст) заблокирована; для `agy` во все вызовы (включая `-c`, `-r`, `--conversation`) передаётся `--settings <вне репо>/<копия>.settings.json`, а `agy-vm coord` запускается без `--add-dir` / `--workspace`.
+> - Координатор по правилу `agy-vm prompt` выводит готовый промпт шага **целиком одним блоком кода прямо в чат**. Владелец копирует этот блок и вручную вставляет (`Cmd+V` -> `Enter`) в открывшееся пустое окно исполнителя.
 
 #### Пример 1: работа над `project-a`
 ```zsh
 # Вкладка 1 — Координатор project-a:
 agy-vm prompt project-a                 # скопировать стартовый промпт координатора в буфер Mac
-agy-vm coord project-a                  # открыть tmux-сессию coord-project-a (Cmd+V -> Enter)
-# (альтернативные движки: agy-vm prompt --claude project-a && agy-vm claude-coord project-a
-#                         agy-vm prompt --codex project-a  && agy-vm codex-coord project-a)
+agy-vm coord project-a                  # проверит verify + /hooks + /permissions --settings и откроет coord-project-a
+# (альтернатива на Claude Code: agy-vm prompt --claude project-a && agy-vm claude-coord project-a)
 
 # Вкладка 2 — Исполнитель шага project-a (открывается ПУСТЫМ, затем Cmd+V промпта из чата координатора):
 agy-vm step project-a s01 task/s01-example high
-# (или на Claude / Codex:
-#  agy-vm claude-exec project-a s01 task/s01-example high
-#  agy-vm codex-exec project-a s01 task/s01-example high)
+# (или на Claude Code: agy-vm claude-exec project-a s01 task/s01-example high)
 
-# Возврат в уже созданный шаг:
+# Возврат в уже созданный шаг (с автоматическим --settings step-s01.settings.json):
 agy-vm step project-a s01 -c
 ```
 
@@ -237,14 +235,11 @@ agy-vm step project-a s01 -c
 # Вкладка 3 — Координатор project-b:
 agy-vm prompt project-b                 # скопировать стартовый промпт координатора project-b в буфер Mac
 agy-vm coord project-b                  # открыть tmux-сессию coord-project-b (Cmd+V -> Enter)
-# (альтернативные движки: agy-vm prompt --claude project-b && agy-vm claude-coord project-b
-#                         agy-vm prompt --codex project-b  && agy-vm codex-coord project-b)
+# (альтернатива на Claude Code: agy-vm prompt --claude project-b && agy-vm claude-coord project-b)
 
 # Вкладка 4 — Исполнитель шага project-b (открывается ПУСТЫМ, затем Cmd+V промпта из чата координатора):
 agy-vm step project-b m01 feat/m01-example high
-# (или на Claude / Codex:
-#  agy-vm claude-exec project-b m01 feat/m01-example high
-#  agy-vm codex-exec project-b m01 feat/m01-example high)
+# (или на Claude Code: agy-vm claude-exec project-b m01 feat/m01-example high)
 
 # Возврат в уже созданный шаг project-b:
 agy-vm step project-b m01 -c
@@ -261,7 +256,7 @@ agy-vm stats          # снимок CPU/RAM (Mac + VM), PSI, free -h, топ-15
 agy-vm top            # мониторинг CPU / RAM / дисков / процессов VM в реальном времени (btop)
 agy-vm stop           # остановить VM после работы и вернуть RAM хостовому Mac
 agy-vm put [--exec] [repo] <file...> # передать файлы с Mac в ~/projects/<repo>/inbox/ (0644) + @пути в pbcopy
-agy-vm trust [repo]   # пересобрать trustedWorkspaces (agy) и точечное доверие ~/.codex/config.toml
+agy-vm trust [repo]   # пересобрать trustedWorkspaces, <копия>.settings.json и точечное доверие ~/.codex/config.toml
 ```
 
 Если вы обновили репозиторий `~/vm-setup` (`git pull`), повторно прогоните `./bootstrap-mac.sh` — он идемпотентно обновит настройки Mac, скрипты внутри VM и конфиги обоих пользователей, не удаляя клонированные проекты, историю сессий и сохранённые авторизации.

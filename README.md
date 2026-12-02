@@ -7,19 +7,20 @@
 * **VM:** `agy-gauntlet` (Lima `vmType: vz`, Ubuntu 24.04 LTS ARM64, `12 vCPU / 14 GiB RAM / 120 GiB ext4`, `mounts: []` — домашний каталог Mac не монтируется).
 * **Инструментарий VM:** OpenJDK 21 + OpenJDK 25 (для проектов на Gradle 9.8+), Node.js 22 LTS + Corepack, системные библиотеки Chromium для Playwright, Docker Engine (`CgroupDriver=systemd`), `gh`, `btop`, `bubblewrap`, `ripgrep`, `poppler-utils`, `tmux`.
 * **Модель разрешений и защита от 60s EOF:**
-  * На хостовом Mac (`./bootstrap-mac.sh`): `"toolPermission": "request-review"` + 86 доменов документации (`--host-mac`), глобальный `~/.gemini/GEMINI.md` (лимит `<= 120` строк на вызов `write_to_file` / `replace_file_content`) и постоянный `LaunchDaemon` `/Library/LaunchDaemons/com.local.tcpkeepalive.plist` (`keepidle=25000`, `keepintvl=10000`).
-  * Внутри VM (`agy-coord`, `agy-exec`): `"toolPermission": "always-proceed"`, `"agentMode": "accept-edits"`, полный список `permissions.deny` (в `~/.claude/settings.json` — правила `Edit(...)` без устаревших `Write(...)` и `"DISABLE_AUTOUPDATER": "1"` в `"env"`), глобальный `~/.gemini/GEMINI.md` (`<= 120` строк на вызов), расширенный allowlist штатных утилит в `~/.claude/settings.json`, `/etc/sysctl.d/99-keepalive.conf` (`time=25`, `intvl=10`, `probes=5`), `/etc/sysctl.d/99-gauntlet.conf` (отключение немаршрутизируемого IPv6) и локальный `agy-ipv4-dns.service` (`127.0.0.1:53`, мгновенный `NODATA` на `AAAA` + `options timeout:1 attempts:2` без 4-секундных таймаутов поверх macOS TUN/VPN).
+  * На хостовом Mac (`./bootstrap-mac.sh`): `"toolPermission": "request-review"` + 86 доменов документации (`--host-mac`, удаление относительных путевых правил из `permissions.deny`), глобальный `~/.gemini/GEMINI.md` (лимит `<= 100` строк на вызов `write_file` / `edit_file`, решение 2.14) и постоянный `LaunchDaemon` `/Library/LaunchDaemons/com.local.tcpkeepalive.plist` (`keepidle=25000`, `keepintvl=10000`).
+  * Внутри VM (`agy-coord`, `agy-exec`): в пользовательском `~/.gemini/antigravity-cli/settings.json` хранятся только домашние абсолютные правила (`<HOME>/...`) и `command(...)` без относительных путей, а для каждой рабочей копии (`coordinator`, `main`, `step-<id>`, `pc-*`) вне репозитория генерируется `/home/<user>/projects/<repo>/<копия>.settings.json` (`0600`) командой `python3 -I gauntlet/adapters/antigravity/agy_hooks.py settings --repo <копия>` и передаётся через `--settings <файл>` во все запуски `agy` (включая `-c`, `-r`, `--conversation` и `/permissions`; решение 2.11). В `~/.claude/settings.json` — правила `Edit(...)` и `"DISABLE_AUTOUPDATER": "1"`, глобальный `~/.gemini/GEMINI.md` — `<= 100` строк на вызов, `/etc/sysctl.d/99-keepalive.conf` (`time=25`, `intvl=10`, `probes=5`), `/etc/sysctl.d/99-gauntlet.conf` и локальный `agy-ipv4-dns.service` (`127.0.0.1:53`).
 * **Контуры внутри VM** (`chmod 0700`, без `sudo`, раздельные `~/.gemini`, `~/.gradle`, `~/.config/gauntlet/host.properties`, `gnome-keyring`):
   * **`agy-coord` (координатор серий):**
-    * `/home/agy-coord/projects/<repo>/coordinator` — клон основной ветки
-    * `/home/agy-coord/projects/<repo>/plan/plan.md` — план серии (вне git)
-    * `/home/agy-coord/projects/<repo>/plan/coordinator-prompt{,-claude,-codex,-grok}.ready.md` — готовые стартовые промпты координатора (общий `plan.md`, генерируются на лету через `agy-vm prompt`)
-    * `/home/agy-coord/projects/<repo>/plan/precheck/` — задания и `.ndjson`-отчёты карточек `precheck-*`
+    * `/home/agy-coord/projects/<repo>/coordinator` — клон основной ветки (`agy-vm coord` запускает `agy` из его корня **без** `--add-dir` и `--workspace`, иначе в `agy 1.5.22` не загружается `.agents/hooks.json`, и до старта `tmux` автоматически выполняет `agy_hooks.py verify`, `agy -p "/hooks"` и `agy -p "/permissions" --settings coordinator.settings.json`; решение 2.15)
+    * `/home/agy-coord/projects/<repo>/coordinator.settings.json` и `pc-*.settings.json` — по-копийные файлы разрешений `agy` (вне git, `0600`)
+    * `/home/agy-coord/projects/<repo>/plan/plan.md` — план серии (вне git; `preflight-coord.txt` — журнал стартовых `/hooks` и `/permissions`)
+    * `/home/agy-coord/projects/<repo>/plan/coordinator-prompt{,-claude,-codex,-grok}.ready.md` — готовые стартовые промпты координатора (источник правил — файлы набора, без дублирующих зашитых блоков)
+    * `/home/agy-coord/projects/<repo>/plan/precheck/` — задания и отчёты карточек `precheck-*`
     * `/home/agy-coord/projects/<repo>/inbox/` — входящие материалы с Mac (`.pdf`, `.docx`, `.md`, скриншоты, архивы; передаются через `agy-vm put`)
     * `/home/agy-coord/projects/<repo>/pc-*` и `verify` — временные `git worktree` карточек и проверки после мержа
   * **`agy-exec` (исполнитель шагов):**
-    * `/home/agy-exec/projects/<repo>/main` — базовый чистый клон
-    * `/home/agy-exec/projects/<repo>/step-<id>` — изолированные `git worktree` рабочих шагов (параллелизм задаётся динамически через `~/.config/gauntlet/host.properties`)
+    * `/home/agy-exec/projects/<repo>/main` — базовый чистый клон (`main.settings.json`)
+    * `/home/agy-exec/projects/<repo>/step-<id>` — изолированные `git worktree` рабочих шагов + `/home/agy-exec/projects/<repo>/step-<id>.settings.json` (`0600`, `--settings` во всех запусках `agy`)
     * `/home/agy-exec/projects/<repo>/inbox/` — входящие файлы для сессии исполнителя (`agy-vm put --exec`)
 * **Управляющий CLI на Mac:** [bin/agy-vm](bin/agy-vm) (симлинк `~/.local/bin/agy-vm`).
 
@@ -76,7 +77,7 @@ agy-vm coord quorum-code neon xhigh # координатор для quorum-code 
 3. **Перенос облачной сессии из `claude.ai/code` в VM:** `agy-vm claude-teleport [repo] [session_id|url]` (требуется OAuth-авторизация `agy-vm auth claude coord`; после переноса проверить `/model fable` и `/effort max`, в старую браузерную вкладку больше не писать; со следующего раза сессия открывается штатно через `agy-vm claude-coord [repo] fable max -c`).
 
 ### Открытие и возврат в рабочий шаг исполнителя (`agy-exec`, в `tmux` + `--remote-control`)
-> **Правило пустого старта:** `agy-vm step`, `agy-vm claude-exec` и `agy-vm codex-exec` для любого репозитория **всегда** открывают чистую интерактивную сессию с пустым полем ввода (без передачи промпта аргументом CLI и без `$(cat ...)` — контуры `agy-coord` и `agy-exec` изолированы правами `0700`). Координатор выводит готовый промпт шага целиком одним блоком кода в чат — скопируйте его и вставьте вручную в открывшееся окно исполнителя.
+> **Исполнители набора Gauntlet и правило пустого старта:** в репозиториях с набором Gauntlet исполнителями шага служат **только Claude Code (`agy-vm claude-exec`) и Antigravity (`agy-vm step`)** — для `codex-exec` и `grok-exec` адаптера в наборе нет (это сессии без хуков `guard` и `Stop`; Codex заморожен ревизией `4.18.0`). Команды запуска всегда открывают чистую интерактивную сессию с пустым полем ввода без передачи промпта аргументом CLI и без `$(cat ...)` (контуры `agy-coord` и `agy-exec` изолированы правами `0700`); для `agy-vm step` автоматически генерируется `/home/agy-exec/projects/<repo>/step-<id>.settings.json` и передаётся `--settings` во все вызовы `agy`, включая `-c`, `-r` и `--conversation`.
 
 ```zsh
 # Новый шаг в выбранном репозитории — штатный режим (Gemini 4 Neon, High):
@@ -88,7 +89,7 @@ agy-vm step quorum-code q01 feat/ui-flow xhigh      # повышенная сл�
 # Шаг на Gemini 4 Carbon (High):
 agy-vm step <repo> <id> <branch> high carbon
 
-# Мгновенный возврат в уже открытый шаг (присоединяется к живому tmux или запускает agy -c):
+# Мгновенный возврат в уже открытый шаг (присоединяется к живому tmux или запускает agy -c --settings):
 agy-vm step rvl-online k17 -c
 agy-vm step medius m04 -c
 agy-vm step <repo> <id> -r <CONVERSATION_ID>
@@ -109,7 +110,7 @@ agy-vm put --exec rvl-online ~/Downloads/fixture.zip
 ```
 
 ### Независимое внешнее ревью PR из VM (`agy-vm review`)
-Подкоманда `agy-vm review` (реализована в [bin/agy-vm-review](bin/agy-vm-review)) выкачивает голову PR и `merge-base` в изолированные read-only `git worktree` внутри `/home/agy-exec/reviews/<engine>-<repo>-pr<N>/{head,base}`, копирует готовый промпт ревью в буфер обмена Mac и открывает чистую read-only сессию (работает для любого `[owner/]repo` даже без предварительного `agy-vm init`). Если в доверенной базе `../base` есть `gauntlet/hooks/stop_gate.py`, промпт автоматически включает механические проверки Gauntlet `4.16.0` (`--diff-digest`, `prose_check.py`, `symbol_map.py`, `docs_registry.py`, `report_check.py --reviewer`) строго из `../base`, не запуская скрипты проверяемой ветки:
+Подкоманда `agy-vm review` (реализована в [bin/agy-vm-review](bin/agy-vm-review)) выкачивает голову PR и `merge-base` в изолированные read-only `git worktree` внутри `/home/agy-exec/reviews/<engine>-<repo>-pr<N>/{head,base}`, копирует готовый промпт ревью в буфер обмена Mac и открывает чистую read-only сессию (работает для любого `[owner/]repo` даже без предварительного `agy-vm init`). Если в доверенной базе `../base` есть `gauntlet/hooks/stop_gate.py`, промпт автоматически включает механические проверки Gauntlet `4.17.0` (`--diff-digest`, `prose_check.py`, `symbol_map.py`, `docs_registry.py`, `report_check.py --reviewer`) строго из `../base`, не запуская скрипты проверяемой ветки:
 
 ```zsh
 # Запустить независимое ревью PR (в открывшемся окне: Cmd+V -> Enter):
@@ -131,7 +132,7 @@ agy-vm review --list       # список каталогов в ~/reviews, SHA �
 agy-vm review --clean      # удалить ~/reviews и выполнить git worktree prune
 ```
 
-### Обслуживание рабочих копий, резервные Claude Code, Codex CLI, Grok Build и shell
+### Обслуживание рабочих копий, резервный Claude Code, внешние CLI и shell
 ```zsh
 agy-vm auth claude [coord|exec|both] [--console]  # авторизация резервного Claude Code CLI
 agy-vm auth grok [coord|exec|both] [--key]        # авторизация Grok Build (по умолч. both; grok login в ~/.grok или --key в keyring)
@@ -139,19 +140,19 @@ agy-vm auth codex [coord|exec|both] [--key]       # авторизация OpenA
 agy-vm claude-coord [repo] [model] [effort]       # сессия координатора на Claude Code (по умолч. opus, high)
 agy-vm claude-teleport [repo] [session_id|url]    # перенос облачной сессии координатора из claude.ai/code в VM
 agy-vm claude-exec [repo] <id> [branch] [effort]  # сессия исполнителя в step-<id> на Claude Code (по умолч. opus, high)
-agy-vm codex-coord [repo] [model] [effort] [-c|-r <id>]          # координатор на Codex (gpt-6.2-astra, high; или agy-vm coord --codex ...)
-agy-vm codex-exec [repo] <step> [branch] [effort] [model] [-c|-r <id>] # исполнитель на Codex (gpt-6.2-sol, high; или agy-vm step --codex ...)
-agy-vm grok-coord [repo] [model] [effort] [-c|-r <id>]           # координатор на Grok Build (grok-4.7, xhigh; или agy-vm coord --grok ...)
-agy-vm grok-exec [repo] <step> [branch] [effort] [model] [-c|-r <id>]  # исполнитель на Grok Build (grok-4.7, high; или agy-vm step --grok ...)
+agy-vm codex-coord [repo] [model] [effort] [-c|-r <id>]          # Codex в coordinator (без хуков набора; заморожен 4.18.0)
+agy-vm codex-exec [repo] <step> [branch] [effort] [model] [-c|-r <id>] # Codex в step-<id> (без хуков набора; не для Gauntlet-шагов)
+agy-vm grok-coord [repo] [model] [effort] [-c|-r <id>]           # Grok Build в coordinator (без хуков набора)
+agy-vm grok-exec [repo] <step> [branch] [effort] [model] [-c|-r <id>]  # Grok Build в step-<id> (без хуков набора; не для Gauntlet-шагов)
 agy-vm review --<fable|opus|astra|grok> [owner/]repo <PR>        # независимое read-only ревью PR в изолированном worktree (--copy/--list/--clean)
 agy-vm put [--exec] [repo] <file...>              # передать файлы с Mac в ~/projects/<repo>/inbox/ (0644) и скопировать @пути в pbcopy
-agy-vm trust [repo]                               # обновить доверие путей (agy, Claude, Codex и Grok trusted_folders.toml)
+agy-vm trust [repo]                               # обновить доверие путей и сгенерировать <копия>.settings.json вне репо
 agy-vm shell coord                                # интерактивный bash под agy-coord
 agy-vm shell exec                                 # интерактивный bash под agy-exec
 agy-vm shell admin                                # сервисный пользователь Lima (с sudo для apt / системных работ)
 ```
 
-> **Примечание по Codex CLI (`~/.codex/config.toml`):** в пользовательском конфиге намеренно **не** задаются `sandbox_mode` и `[sandbox_workspace_write]` (чтобы работал проектный профиль `default_permissions = "gauntlet"` из `.codex/config.toml`), а доверие `trust_level = "trusted"` выдаётся точечно только для `coordinator`, `main` и конкретных `step-*` (временные worktree внешних read-only карточек не наследуют доверие). Команды `codex-coord` и `codex-exec` запускают `codex` и `codex resume` с флагом `--no-daemon` (убирает модальное окно `Running without the shared background server` в Codex 0.172.0).
+> **Примечание по Codex и Grok Build в репозиториях с набором Gauntlet:** в репозиториях с набором исполнителями служат **только Claude Code и `agy`**. Команды `grok-exec` и `codex-exec` (а также `grok-coord` / `codex-coord`) запускаются без адаптера и хуков набора (`guard` и `Stop`); адаптер Codex заморожен ревизией `4.18.0`. В контуре Gauntlet `4.17.0` `codex` и `grok` применяются как внешние read-only маршруты карточек/ревью (`subagents.route`, `turbo.py`, `agy-vm review`).
 
 ### Быстрые клавиши `tmux` внутри сессий `coord-*` / `step-*`
 * **`Ctrl+B`, затем `D`** — отсоединиться от `tmux`-сессии (сессия `agy`/`claude`/`codex` и фоновые гейты продолжают работать внутри VM).

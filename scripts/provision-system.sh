@@ -355,10 +355,11 @@ chmod 0755 /usr/local/bin/agy-unlock-keyring
 
 cat <<'TRUST_EOF' > /usr/local/bin/agy-trust
 #!/usr/bin/env python3
-"""Register project directories and worktrees in agy, Claude, Codex, and Grok configs."""
+"""Register project directories and worktrees in agy, Claude, Codex, and Grok configs, and emit per-copy <copy>.settings.json."""
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import tomllib
@@ -390,6 +391,7 @@ targets = [projects_real] if os.path.isdir(projects_dir) else []
 plan_dirs = []
 codex_targets = []
 repo_parents = set()
+emitted_settings = 0
 
 if os.path.isdir(projects_dir):
     repos = [filter_repo] if filter_repo else sorted(os.listdir(projects_dir))
@@ -412,6 +414,7 @@ if os.path.isdir(projects_dir):
             main_dir = os.path.join(repo_dir, "main")
             if os.path.isdir(main_dir):
                 codex_targets.append(os.path.realpath(main_dir))
+        live_copy_names = set()
         for sub in sorted(os.listdir(repo_dir)):
             if sub.startswith("."):
                 continue
@@ -419,6 +422,22 @@ if os.path.isdir(projects_dir):
             if os.path.isdir(sub_path):
                 sub_real = os.path.realpath(sub_path)
                 targets.append(sub_real)
+                if os.path.exists(os.path.join(sub_path, ".git")):
+                    live_copy_names.add(sub)
+                    hooks_py = os.path.join(sub_path, "gauntlet", "adapters", "antigravity", "agy_hooks.py")
+                    if os.path.isfile(hooks_py):
+                        r_set = subprocess.run(
+                            [sys.executable, "-I", hooks_py, "settings", "--repo", sub_real],
+                            cwd=sub_real, capture_output=True, text=True,
+                        )
+                        if r_set.returncode == 0 and r_set.stdout.strip():
+                            out_sf = os.path.join(repo_dir, f"{sub}.settings.json")
+                            tmp_sf = f"{out_sf}.tmp"
+                            with open(tmp_sf, "w", encoding="utf-8") as sf:
+                                sf.write(r_set.stdout)
+                            os.chmod(tmp_sf, 0o600)
+                            os.replace(tmp_sf, out_sf)
+                            emitted_settings += 1
                 if user == "agy-exec" and sub.startswith("step-"):
                     codex_targets.append(sub_real)
                 elif user == "agy-exec" and sub == "steps":
@@ -428,6 +447,15 @@ if os.path.isdir(projects_dir):
                             nested_real = os.path.realpath(nested_path)
                             targets.append(nested_real)
                             codex_targets.append(nested_real)
+        # Prune stale <copy>.settings.json for deleted worktrees (coordinator, step-*, pc-*, verify)
+        for entry_fn in sorted(os.listdir(repo_dir)):
+            if entry_fn.endswith(".settings.json"):
+                copy_name = entry_fn[:-len(".settings.json")]
+                if copy_name not in live_copy_names and not os.path.isdir(os.path.join(repo_dir, copy_name)):
+                    try:
+                        os.remove(os.path.join(repo_dir, entry_fn))
+                    except OSError:
+                        pass
 
 added_trust = 0
 for t in targets:
@@ -441,6 +469,27 @@ for pdir in plan_dirs:
     if rule not in allow:
         allow.append(rule)
         added_allow += 1
+
+# Strip any legacy relative path rules from user ~/.gemini/antigravity-cli/settings.json (decision 2.11)
+perm_re = re.compile(r"^([a-z_]+)\((.*)\)$", re.S)
+non_path_acts = {"command", "mcp", "read_url"}
+raw_deny = cfg.setdefault("permissions", {}).setdefault("deny", [])
+kept_deny = []
+for dr in raw_deny:
+    if not isinstance(dr, str):
+        continue
+    dm = perm_re.match(dr)
+    if not dm:
+        continue
+    d_act, d_tgt = dm.group(1), dm.group(2)
+    if d_act not in non_path_acts:
+        if not d_tgt or not os.path.isabs(d_tgt) or d_tgt.startswith("~") or "<" in d_tgt or ">" in d_tgt:
+            continue
+    if dr not in kept_deny:
+        kept_deny.append(dr)
+cfg["permissions"]["deny"] = kept_deny
+if user == "agy-coord":
+    cfg.pop("allowNonWorkspaceAccess", None)
 
 tmp = f"{settings_path}.tmp"
 with open(tmp, "w", encoding="utf-8") as f:
@@ -636,7 +685,8 @@ grok_total = len(merged_grok)
 
 print(
     f"[{user}] trustedWorkspaces: +{added_trust} (total={len(trusted)}), "
-    f"plan allow: +{added_allow}, codex projects: +{added_codex} (total={codex_total}), "
+    f"copy settings: {emitted_settings}, plan allow: +{added_allow}, "
+    f"codex projects: +{added_codex} (total={codex_total}), "
     f"grok folders: +{added_grok} (total={grok_total})"
 )
 TRUST_EOF
@@ -665,52 +715,45 @@ chmod 0755 /usr/local/bin/agy-as
 
 cat <<'CARD_EOF' > /usr/local/bin/agy-card-check
 #!/usr/bin/env python3
-"""Normalize agy 1.5.x stream-json (json_schema echo + multi-JSON response) and delegate to repo agy_card_check.py."""
-import json, os, subprocess, sys, tempfile
+"""Delegate headless stream check to Gauntlet 4.17.0 repo agy_card_check.py (--reviewer / --out)."""
+import os, subprocess, sys
 
-if len(sys.argv) < 2:
-    sys.exit("Usage: agy-card-check <run.ndjson> [<project>]")
+argv = sys.argv[1:]
+if not argv or argv[0] in ("-h", "--help"):
+    sys.exit("Usage: agy-card-check [--reviewer] <run.ndjson> [--out <report.md>] [<project>]")
 
-src = sys.argv[1]
-project = sys.argv[2] if len(sys.argv) > 2 else os.getcwd()
+fwd, pos = [], []
+i = 0
+while i < len(argv):
+    if argv[i] == "--reviewer":
+        fwd.append("--reviewer")
+        i += 1
+    elif argv[i] == "--out":
+        if i + 1 >= len(argv):
+            sys.exit("agy-card-check: --out requires a path")
+        fwd.extend(["--out", argv[i + 1]])
+        i += 2
+    elif argv[i].startswith("--out="):
+        fwd.append(argv[i])
+        i += 1
+    else:
+        pos.append(argv[i])
+        i += 1
+
+if not pos or len(pos) > 2:
+    sys.exit("Usage: agy-card-check [--reviewer] <run.ndjson> [--out <report.md>] [<project>]")
+
+src = pos[0]
+project = pos[1] if len(pos) == 2 else os.getcwd()
 checker = os.path.join(project, "gauntlet/adapters/antigravity/agy_card_check.py")
+if not os.path.isfile(checker):
+    top = subprocess.run(["git", "-C", project, "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+    if top:
+        checker = os.path.join(top, "gauntlet/adapters/antigravity/agy_card_check.py")
+if not os.path.isfile(checker):
+    sys.exit(f"agy-card-check: missing {checker}")
 
-dec = json.JSONDecoder()
-out = []
-with open(src, encoding="utf-8", errors="replace") as fh:
-    for line in fh:
-        try:
-            obj = json.loads(line)
-        except ValueError:
-            out.append(line.rstrip("\n"))
-            continue
-        for k in ("init", "result"):
-            if isinstance(obj.get(k), dict):
-                obj[k].pop("json_schema", None)
-        res = obj.get("result")
-        if isinstance(res, dict) and isinstance(res.get("response"), str):
-            s = res["response"].lstrip()
-            objs, pos = [], 0
-            while pos < len(s):
-                try:
-                    val, pos = dec.raw_decode(s, pos)
-                    objs.append(val)
-                    while pos < len(s) and s[pos].isspace():
-                        pos += 1
-                except ValueError:
-                    break
-            if objs:
-                res["response"] = json.dumps(objs[-1], ensure_ascii=False)
-        out.append(json.dumps(obj, ensure_ascii=False))
-
-fd, tmp = tempfile.mkstemp(prefix="agy-card-", suffix=".ndjson")
-try:
-    with os.fdopen(fd, "w", encoding="utf-8") as w:
-        w.write("\n".join(out) + "\n")
-    sys.exit(subprocess.call([sys.executable, "-I", checker, tmp, project]))
-finally:
-    if os.path.exists(tmp):
-        os.remove(tmp)
+sys.exit(subprocess.call([sys.executable, "-I", "-B", checker, *fwd, src]))
 CARD_EOF
 chmod 0755 /usr/local/bin/agy-card-check
 
