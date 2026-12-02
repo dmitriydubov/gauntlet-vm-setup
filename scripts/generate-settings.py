@@ -152,6 +152,12 @@ AGY_COMMON_COMMANDS = [
     "command(python3 -B gauntlet/tools/docs_registry.py)",
     "command(python3 -I -B gauntlet/tools/docs_registry.py)",
     "command(python3 -B \"$(git rev-parse --show-toplevel)/gauntlet/tools/docs_registry.py\")",
+    "command(python3 gauntlet/tools/turbo.py)",
+    "command(python3 -B gauntlet/tools/turbo.py)",
+    "command(python3 -I -B gauntlet/tools/turbo.py)",
+    "command(python3 -B \"$(git rev-parse --show-toplevel)/gauntlet/tools/turbo.py\")",
+    "command(GROK_SANDBOX=read-only timeout 3600 grok -p -)",
+    "command(GROK_SANDBOX=read-only grok -r)",
 ]
 
 AGY_COORD_EXTRA_ALLOW = [
@@ -190,6 +196,8 @@ CLAUDE_COMMON_COMMANDS = [
     "Bash(grok *)",
     "Bash(grok -p:*)",
     "Bash(grok -r:*)",
+    "Bash(GROK_SANDBOX=read-only timeout 3600 grok -p -:*)",
+    "Bash(GROK_SANDBOX=read-only grok -r:*)",
     "Bash(head *)",
     "Bash(java *)",
     "Bash(javac *)",
@@ -219,6 +227,10 @@ CLAUDE_COMMON_COMMANDS = [
     "Bash(python3 -B \"$(git rev-parse --show-toplevel)/gauntlet/tools/symbol_map.py\":*)",
     "Bash(python3 gauntlet/tools/docs_registry.py:*)",
     "Bash(python3 -B \"$(git rev-parse --show-toplevel)/gauntlet/tools/docs_registry.py\":*)",
+    "Bash(python3 gauntlet/tools/turbo.py:*)",
+    "Bash(python3 -B gauntlet/tools/turbo.py:*)",
+    "Bash(python3 -I -B gauntlet/tools/turbo.py:*)",
+    "Bash(python3 -B \"$(git rev-parse --show-toplevel)/gauntlet/tools/turbo.py\":*)",
     "Bash(rg *)",
     "Bash(rg:*)",
     "Bash(sed *)",

@@ -6,7 +6,7 @@
 - **Google Antigravity CLI (`agy`)** — основной движок координатора и исполнителя;
 - **Claude Code CLI (`claude 2.1.332`)** — резервный движок координатора и исполнителя;
 - **OpenAI Codex CLI (`codex 0.172.0`)** — внешний read-only маршрут карточек/ревью (`:read-only` без сети) и третий резервный движок координатора/исполнителя (`--no-daemon`);
-- **Grok Build CLI (`grok 1.0.92` + `bubblewrap`)** — внешний read-only маршрут карточек пред-проверки и ревью.
+- **Grok Build CLI (`grok 1.0.97+` + `bubblewrap`)** — внешний read-only маршрут карточек пред-проверки и ревью, включая параллельный режим Турбо (`gauntlet/tools/turbo.py`).
 
 ---
 
@@ -167,9 +167,9 @@ agy-vm auth grok                   # device-code в ~/.grok (или: agy-vm auth
   agy-vm codex-exec [repo] k17 -c                             # вернуться в шаг / продолжить сессию
   ```
 
-### 3. Экономия квоты на read-only сабагентах (`codex` или `grok`)
+### 3. Экономия квоты на read-only сабагентах (`codex`, `grok` и режим Турбо `turbo.py`)
 - Пишущие роли (`specifier`, `hardener`, основной кодер) всегда исполняются внутри активного движка (`agy`, `claude` или `codex`).
-- Read-only карточки пред-проверки (`precheck-*`) и `reviewer` при `subagents.route=ask` координатор предложит отправить во внешний `codex` (`codex exec --sandbox read-only` без сети и без доверия временной копии) или `grok` (`grok --sandbox read-only` через `bwrap`).
+- Read-only карточки пред-проверки (`precheck-*`) и `reviewer` при `subagents.route=ask` координатор предложит отправить во внешний `codex` (`codex exec --sandbox read-only` без сети и без доверия временной копии), `grok` (`grok --sandbox read-only` через `bwrap`) или параллельный **режим Турбо** (`gauntlet/tools/turbo.py`, Grok Build `1.0.97+`, `subagents.turbo*`: параллельные карточки + второй ревьюер на шаге 7 с приёмкой через `report_check.py`).
 
 ### 4. Независимое внешнее ревью PR (`Fable`, `Opus`, `Astra`, `Grok`) внутри VM
 Подкоманда `agy-vm review` сама выкачивает голову PR и `merge-base` в изолированные read-only `git worktree` внутри `/home/agy-exec/reviews/<engine>-<repo>-pr<N>/{head,base}`, кладёт готовый промпт ревью в буфер обмена Mac и открывает чистую сессию без `GAUNTLET_GUARD=off` и без загрузки недоверенных хуков из ветки PR (работает и для любого `[owner/]repo` без предварительного `agy-vm init`):
