@@ -442,6 +442,66 @@ for pdir in plan_dirs:
         allow.append(rule)
         added_allow += 1
 
+# Refresh strictly absolute per-worktree deny rules (Gauntlet 4.17.0 decision 2.11: relative rules crash agy 1.5.22 sandbox)
+agy_repo_suffixes = [
+    "gauntlet/", ".claude/", ".agents/", ".gemini/", ".grok/", ".codex/", ".qwen/", ".kimi-code/",
+    "CLAUDE.md", "GEMINI.md", "QWEN.md", "AGENTS.md", "AGENTS.override.md",
+    ".qwenignore", ".agentignore", ".aiignore", ".mcp.json",
+    ".github/workflows/gauntlet.yml", ".github/workflows/gauntlet-kit.yml",
+    ".github/workflows/gauntlet-weekly.yml", ".github/workflows/worker-patch.yml", ".gitlab-ci.yml",
+    "CODEOWNERS", ".github/CODEOWNERS", ".gitlab/CODEOWNERS", ".git/",
+]
+all_git_wts = []
+if os.path.isdir(projects_dir):
+    for r_entry in sorted(os.listdir(projects_dir)):
+        if r_entry.startswith("."):
+            continue
+        r_dir = os.path.join(projects_dir, r_entry)
+        if not os.path.isdir(r_dir):
+            continue
+        for s_entry in sorted(os.listdir(r_dir)):
+            if s_entry.startswith("."):
+                continue
+            s_path = os.path.join(r_dir, s_entry)
+            if not os.path.isdir(s_path):
+                continue
+            if os.path.exists(os.path.join(s_path, ".git")):
+                all_git_wts.append(os.path.realpath(s_path))
+            elif s_entry == "steps":
+                for n_entry in sorted(os.listdir(s_path)):
+                    n_path = os.path.join(s_path, n_entry)
+                    if not n_entry.startswith(".") and os.path.isdir(n_path) and os.path.exists(os.path.join(n_path, ".git")):
+                        all_git_wts.append(os.path.realpath(n_path))
+all_git_wts = sorted(set(all_git_wts))
+perm_re = re.compile(r"^([a-z_]+)\((.*)\)$", re.S)
+non_path_acts = {"command", "mcp", "read_url"}
+raw_deny = cfg.setdefault("permissions", {}).setdefault("deny", [])
+kept_deny = []
+for dr in raw_deny:
+    if not isinstance(dr, str):
+        continue
+    dm = perm_re.match(dr)
+    if not dm:
+        continue
+    d_act, d_tgt = dm.group(1), dm.group(2)
+    if d_act not in non_path_acts:
+        if not d_tgt or not os.path.isabs(d_tgt) or d_tgt.startswith("~") or "<" in d_tgt or ">" in d_tgt:
+            continue
+        if d_tgt.startswith(projects_real + os.sep) and not any(d_tgt == wt or d_tgt.startswith(wt + os.sep) for wt in all_git_wts):
+            continue
+    if dr not in kept_deny:
+        kept_deny.append(dr)
+wt_rules = []
+for wt in all_git_wts:
+    wt_c = wt.rstrip(os.sep) or os.sep
+    for sfx in agy_repo_suffixes:
+        wt_rules.append(f"write_file({wt_c}/{sfx})")
+merged_deny = list(wt_rules)
+for dr in kept_deny:
+    if dr not in merged_deny:
+        merged_deny.append(dr)
+cfg["permissions"]["deny"] = merged_deny
+
 tmp = f"{settings_path}.tmp"
 with open(tmp, "w", encoding="utf-8") as f:
     json.dump(cfg, f, indent=2, ensure_ascii=False)
@@ -665,52 +725,45 @@ chmod 0755 /usr/local/bin/agy-as
 
 cat <<'CARD_EOF' > /usr/local/bin/agy-card-check
 #!/usr/bin/env python3
-"""Normalize agy 1.5.x stream-json (json_schema echo + multi-JSON response) and delegate to repo agy_card_check.py."""
-import json, os, subprocess, sys, tempfile
+"""Delegate headless stream check to Gauntlet 4.17.0 repo agy_card_check.py (--reviewer / --out)."""
+import os, subprocess, sys
 
-if len(sys.argv) < 2:
-    sys.exit("Usage: agy-card-check <run.ndjson> [<project>]")
+argv = sys.argv[1:]
+if not argv or argv[0] in ("-h", "--help"):
+    sys.exit("Usage: agy-card-check [--reviewer] <run.ndjson> [--out <report.md>] [<project>]")
 
-src = sys.argv[1]
-project = sys.argv[2] if len(sys.argv) > 2 else os.getcwd()
+fwd, pos = [], []
+i = 0
+while i < len(argv):
+    if argv[i] == "--reviewer":
+        fwd.append("--reviewer")
+        i += 1
+    elif argv[i] == "--out":
+        if i + 1 >= len(argv):
+            sys.exit("agy-card-check: --out requires a path")
+        fwd.extend(["--out", argv[i + 1]])
+        i += 2
+    elif argv[i].startswith("--out="):
+        fwd.append(argv[i])
+        i += 1
+    else:
+        pos.append(argv[i])
+        i += 1
+
+if not pos or len(pos) > 2:
+    sys.exit("Usage: agy-card-check [--reviewer] <run.ndjson> [--out <report.md>] [<project>]")
+
+src = pos[0]
+project = pos[1] if len(pos) == 2 else os.getcwd()
 checker = os.path.join(project, "gauntlet/adapters/antigravity/agy_card_check.py")
+if not os.path.isfile(checker):
+    top = subprocess.run(["git", "-C", project, "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+    if top:
+        checker = os.path.join(top, "gauntlet/adapters/antigravity/agy_card_check.py")
+if not os.path.isfile(checker):
+    sys.exit(f"agy-card-check: missing {checker}")
 
-dec = json.JSONDecoder()
-out = []
-with open(src, encoding="utf-8", errors="replace") as fh:
-    for line in fh:
-        try:
-            obj = json.loads(line)
-        except ValueError:
-            out.append(line.rstrip("\n"))
-            continue
-        for k in ("init", "result"):
-            if isinstance(obj.get(k), dict):
-                obj[k].pop("json_schema", None)
-        res = obj.get("result")
-        if isinstance(res, dict) and isinstance(res.get("response"), str):
-            s = res["response"].lstrip()
-            objs, pos = [], 0
-            while pos < len(s):
-                try:
-                    val, pos = dec.raw_decode(s, pos)
-                    objs.append(val)
-                    while pos < len(s) and s[pos].isspace():
-                        pos += 1
-                except ValueError:
-                    break
-            if objs:
-                res["response"] = json.dumps(objs[-1], ensure_ascii=False)
-        out.append(json.dumps(obj, ensure_ascii=False))
-
-fd, tmp = tempfile.mkstemp(prefix="agy-card-", suffix=".ndjson")
-try:
-    with os.fdopen(fd, "w", encoding="utf-8") as w:
-        w.write("\n".join(out) + "\n")
-    sys.exit(subprocess.call([sys.executable, "-I", checker, tmp, project]))
-finally:
-    if os.path.exists(tmp):
-        os.remove(tmp)
+sys.exit(subprocess.call([sys.executable, "-I", "-B", checker, *fwd, src]))
 CARD_EOF
 chmod 0755 /usr/local/bin/agy-card-check
 

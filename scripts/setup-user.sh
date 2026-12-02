@@ -226,7 +226,7 @@ mkdir -p "$HOME/.codex" "$HOME/.gemini"
 chmod 0700 "$HOME/.codex" "$HOME/.gemini"
 python3 /usr/local/share/agy-setup/generate-settings.py "$ROLE"
 
-# Global anti-60s streaming EOF rule for Antigravity CLI (~/.gemini/GEMINI.md, <= 120 lines)
+# Global anti-60s streaming EOF rule for Antigravity CLI (~/.gemini/GEMINI.md, <= 100 lines, Gauntlet 4.17.0 decision 2.14)
 python3 - <<'PY'
 import os, re
 
@@ -234,10 +234,10 @@ path = os.path.expanduser("~/.gemini/GEMINI.md")
 header = "# Глобальные технические ограничения стриминга Antigravity CLI"
 block = (
     f"{header}\n"
-    "- Шлюз CloudCode разрывает соединение (unexpected EOF), если генерация одного вызова инструмента занимает больше 60 секунд без отправки токенов.\n"
-    "- НИКОГДА не передавай больше 120 строк текста за один вызов write_to_file или replace_file_content.\n"
-    "- При создании нового крупного файла (>120 строк) сначала создай базовый каркас до 120 строк через write_to_file, затем дописывай остальные разделы последовательными вызовами replace_file_content по 60-120 строк.\n"
-    "- При вычитке или редактировании длинных файлов всегда разбивай правки на несколько коротких вызовов replace_file_content (до 70-120 строк каждый).\n"
+    "- Шлюз CloudCode разрывает соединение (`Model unavailable` / `unexpected EOF`), если генерация одного вызова инструмента занимает больше 60 секунд без отправки токенов.\n"
+    "- НИКОГДА не передавай больше 100 строк текста за один вызов `write_file` или `edit_file` (а в IDE/SDK — `write_to_file` / `replace_file_content`).\n"
+    "- При создании нового крупного файла (>100 строк) сначала создай базовый каркас до 100 строк через `write_file`, затем дописывай остальные разделы последовательными вызовами `edit_file` по 60–100 строк.\n"
+    "- При вычитке или редактировании длинных файлов всегда разбивай правки на короткие вызовы `edit_file` (до 60–100 строк каждый); при ошибке `Model unavailable` разбей правку мельче (до 80 строк) и не повторяй тот же крупный вызов.\n"
 )
 
 existing = ""

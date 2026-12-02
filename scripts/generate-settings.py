@@ -134,8 +134,10 @@ AGY_COMMON_COMMANDS = [
     "command(jq)",
     "command(python3 -I gauntlet/hooks/report_check.py)",
     "command(python3 -I gauntlet/tools/report_check.py)",
+    "command(python3 -B gauntlet/tools/report_check.py)",
     "command(python3 -I -B gauntlet/tools/report_check.py)",
     "command(python3 gauntlet/tools/report_check.py)",
+    "command(python3 -B \"$(git rev-parse --show-toplevel)/gauntlet/tools/report_check.py\")",
     "command(python3 gauntlet/hooks/stop_gate.py)",
     "command(python3 -B gauntlet/hooks/stop_gate.py)",
     "command(python3 -I -B gauntlet/hooks/stop_gate.py)",
@@ -162,6 +164,8 @@ AGY_COMMON_COMMANDS = [
 
 AGY_COORD_EXTRA_ALLOW = [
     "command(agy -p)",
+    "command(python3 -I gauntlet/adapters/antigravity/agy_hooks.py)",
+    "command(env -u GAUNTLET_GUARD python3 -I gauntlet/adapters/antigravity/agy_hooks.py)",
     "command(python3 -I gauntlet/adapters/antigravity/agy_card_check.py)",
     "command(/usr/local/bin/agy-card-check)",
 ]
@@ -217,8 +221,10 @@ CLAUDE_COMMON_COMMANDS = [
     "Bash(python3 *)",
     "Bash(python3 -I gauntlet/hooks/report_check.py:*)",
     "Bash(python3 -I gauntlet/tools/report_check.py:*)",
+    "Bash(python3 -B gauntlet/tools/report_check.py:*)",
     "Bash(python3 -I -B gauntlet/tools/report_check.py:*)",
     "Bash(python3 gauntlet/tools/report_check.py:*)",
+    "Bash(python3 -B \"$(git rev-parse --show-toplevel)/gauntlet/tools/report_check.py\":*)",
     "Bash(python3 gauntlet/hooks/stop_gate.py:*)",
     "Bash(python3 -B \"$(git rev-parse --show-toplevel)/gauntlet/hooks/stop_gate.py\":*)",
     "Bash(python3 gauntlet/tools/prose_check.py:*)",
@@ -246,6 +252,8 @@ CLAUDE_COMMON_COMMANDS = [
 
 CLAUDE_COORD_EXTRA_ALLOW = [
     "Bash(agy -p:*)",
+    "Bash(python3 -I gauntlet/adapters/antigravity/agy_hooks.py:*)",
+    "Bash(env -u GAUNTLET_GUARD python3 -I gauntlet/adapters/antigravity/agy_hooks.py:*)",
     "Bash(python3 -I gauntlet/adapters/antigravity/agy_card_check.py:*)",
     "Bash(/usr/local/bin/agy-card-check:*)",
 ]
@@ -308,31 +316,71 @@ def load_json_if_exists(path: str) -> dict:
     return {}
 
 
-def build_agy_deny(home: str) -> list[str]:
-    rules = [
-        "write_file(gauntlet/)",
-        "write_file(.claude/)",
-        "write_file(.agents/)",
-        "write_file(.gemini/)",
-        "write_file(.grok/)",
-        "write_file(.codex/)",
-        "write_file(.qwen/)",
-        "write_file(.kimi-code/)",
-        "write_file(CLAUDE.md)",
-        "write_file(GEMINI.md)",
-        "write_file(QWEN.md)",
-        "write_file(AGENTS.md)",
-        "write_file(AGENTS.override.md)",
-        "write_file(.qwenignore)",
-        "write_file(.agentignore)",
-        "write_file(.aiignore)",
-        "write_file(.mcp.json)",
-        "write_file(.github/workflows/gauntlet.yml)",
-        "write_file(.github/workflows/gauntlet-kit.yml)",
-        "write_file(CODEOWNERS)",
-        "write_file(.github/CODEOWNERS)",
-        "write_file(.gitlab/CODEOWNERS)",
-        "write_file(.git/)",
+AGY_REPO_DENY_SUFFIXES = [
+    "gauntlet/",
+    ".claude/",
+    ".agents/",
+    ".gemini/",
+    ".grok/",
+    ".codex/",
+    ".qwen/",
+    ".kimi-code/",
+    "CLAUDE.md",
+    "GEMINI.md",
+    "QWEN.md",
+    "AGENTS.md",
+    "AGENTS.override.md",
+    ".qwenignore",
+    ".agentignore",
+    ".aiignore",
+    ".mcp.json",
+    ".github/workflows/gauntlet.yml",
+    ".github/workflows/gauntlet-kit.yml",
+    ".github/workflows/gauntlet-weekly.yml",
+    ".github/workflows/worker-patch.yml",
+    ".gitlab-ci.yml",
+    "CODEOWNERS",
+    ".github/CODEOWNERS",
+    ".gitlab/CODEOWNERS",
+    ".git/",
+]
+NON_PATH_ACTIONS = frozenset({"command", "mcp", "read_url"})
+PERMISSION_RULE_RE = re.compile(r"^([a-z_]+)\((.*)\)$", re.S)
+
+
+def discover_git_worktrees(projects_root: str) -> list[str]:
+    roots: list[str] = []
+    if not os.path.isdir(projects_root):
+        return roots
+    for repo in sorted(os.listdir(projects_root)):
+        if repo.startswith("."):
+            continue
+        repo_dir = os.path.join(projects_root, repo)
+        if not os.path.isdir(repo_dir):
+            continue
+        for sub in sorted(os.listdir(repo_dir)):
+            if sub.startswith("."):
+                continue
+            sub_path = os.path.join(repo_dir, sub)
+            if not os.path.isdir(sub_path):
+                continue
+            if os.path.exists(os.path.join(sub_path, ".git")):
+                roots.append(os.path.realpath(sub_path))
+            elif sub == "steps":
+                for nested in sorted(os.listdir(sub_path)):
+                    nested_path = os.path.join(sub_path, nested)
+                    if not nested.startswith(".") and os.path.isdir(nested_path) and os.path.exists(os.path.join(nested_path, ".git")):
+                        roots.append(os.path.realpath(nested_path))
+    return sorted(set(roots))
+
+
+def build_agy_deny(home: str, projects_root: str) -> list[str]:
+    rules: list[str] = []
+    for wt in discover_git_worktrees(projects_root):
+        wt_clean = wt.rstrip(os.sep) or os.sep
+        for sfx in AGY_REPO_DENY_SUFFIXES:
+            rules.append(f"write_file({wt_clean}/{sfx})")
+    rules.extend([
         f"write_file({home}/.gemini/)",
         f"write_file({home}/.agents/)",
         f"write_file({home}/.claude/)",
@@ -345,7 +393,8 @@ def build_agy_deny(home: str) -> list[str]:
         f"write_file({home}/.gradle/init.gradle)",
         f"write_file({home}/.gradle/init.gradle.kts)",
         f"write_file({home}/.gradle/init.d/)",
-    ]
+        f"write_file({home}/.env)",
+    ])
     rules.extend(f"command({c})" for c in DENY_GIT_GH_CMDS)
     return rules
 
@@ -525,7 +574,17 @@ def configure_host_mac(home: str) -> None:
         rule = f"read_url({d})"
         if rule not in allow:
             allow.append(rule)
-    deny: list[str] = list(existing_perms.get("deny", []))
+    deny: list[str] = []
+    for raw_rule in existing_perms.get("deny", []):
+        if not isinstance(raw_rule, str):
+            continue
+        m = PERMISSION_RULE_RE.match(raw_rule)
+        if not m:
+            continue
+        act, tgt = m.group(1), m.group(2)
+        if act in NON_PATH_ACTIONS or (tgt and os.path.isabs(tgt) and not tgt.startswith("~") and "<" not in tgt and ">" not in tgt):
+            if raw_rule not in deny:
+                deny.append(raw_rule)
 
     agy_cfg = dict(agy_existing)
     agy_cfg["$schema"] = "https://antigravity.google/schemas/v1/settings.json"
@@ -567,7 +626,7 @@ def main() -> None:
     projects_root = os.path.join(home, "projects")
     os.makedirs(projects_root, mode=0o755, exist_ok=True)
 
-    # 1. Antigravity settings.json (VM contour: always-proceed + full deny list)
+    # 1. Antigravity settings.json (VM contour: always-proceed + strictly absolute deny list)
     agy_path = os.path.join(home, ".gemini", "antigravity-cli", "settings.json")
     agy_existing = load_json_if_exists(agy_path)
 
@@ -584,7 +643,7 @@ def main() -> None:
             if prev.startswith(f"write_file({home}/projects/") and prev.endswith("/plan/)") and prev not in agy_allow:
                 agy_allow.append(prev)
 
-    agy_deny = build_agy_deny(home)
+    agy_deny = build_agy_deny(home, projects_root)
     trusted = [w for w in agy_existing.get("trustedWorkspaces", []) if os.path.exists(w)]
     if projects_root not in trusted:
         trusted.append(projects_root)

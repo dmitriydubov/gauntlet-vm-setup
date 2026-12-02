@@ -167,9 +167,9 @@ agy-vm auth grok                   # device-code в ~/.grok (или: agy-vm auth
   agy-vm codex-exec [repo] k17 -c                             # вернуться в шаг / продолжить сессию
   ```
 
-### 3. Экономия квоты на read-only сабагентах (`codex`, `grok` и режим Турбо `turbo.py`)
+### 3. Экономия квоты на read-only сабагентах (`codex`, `grok`, `agy` и режим Турбо `turbo.py`)
 - Пишущие роли (`specifier`, `hardener`, основной кодер) всегда исполняются внутри активного движка (`agy`, `claude` или `codex`).
-- Read-only карточки пред-проверки (`precheck-*`) и `reviewer` при `subagents.route=ask` координатор предложит отправить во внешний `codex` (`codex exec --sandbox read-only` без сети и без доверия временной копии), `grok` (`grok --sandbox read-only` через `bwrap`) или параллельный **режим Турбо** (`gauntlet/tools/turbo.py`, Grok Build `1.0.97+`, `subagents.turbo*`: параллельные карточки + второй ревьюер на шаге 7 с приёмкой через `report_check.py`).
+- Read-only карточки пред-проверки (`precheck-*`) и `reviewer` при `subagents.route=ask` координатор предложит отправить во внешний `codex` (`codex exec --sandbox read-only` без сети и без доверия временной копии), `grok` (`grok --sandbox read-only` через `bwrap`), `agy` (`agy -p --sandbox --settings "$SETTINGS"` при `agy_hooks.py verify` = `0`, двухшаговая приёмка `agy_card_check.py` + `report_check.py`) или параллельный **режим Турбо** (`gauntlet/tools/turbo.py`, Grok Build `1.0.97+`, `subagents.turbo*`: параллельные карточки + второй ревьюер на шаге 7 с приёмкой через `report_check.py`; при координаторе в `agy` в ревизии 4.17.0 — `Турбо: off`, карточки идут через `invoke_subagent` + `report_check.py --run`).
 
 ### 4. Независимое внешнее ревью PR (`Fable`, `Opus`, `Astra`, `Grok`) внутри VM
 Подкоманда `agy-vm review` сама выкачивает голову PR и `merge-base` в изолированные read-only `git worktree` внутри `/home/agy-exec/reviews/<engine>-<repo>-pr<N>/{head,base}`, кладёт готовый промпт ревью в буфер обмена Mac и открывает чистую сессию без `GAUNTLET_GUARD=off` и без загрузки недоверенных хуков из ветки PR (работает и для любого `[owner/]repo` без предварительного `agy-vm init`):
@@ -241,7 +241,7 @@ agy-vm review --opus  [owner/]repo <PR> [effort] [model] [-c] # Claude Opus 5.5 
 agy-vm review --astra [owner/]repo <PR> [effort] [model] [-c] # Codex gpt-6.2-astra (effort=xhigh, --sandbox read-only)
 agy-vm review --grok  [owner/]repo <PR> [effort] [model] [-c] # Grok 4.7 XHigh (--sandbox read-only)
 agy-vm review --copy  <fable|opus|astra|grok|all> [PR]        # вытащить чистый Markdown отчёта из JSONL в pbcopy
-agy-vm review --list                                          # проверить активные копии ревью и чистоту git-дерева
+agy-vm review --list                                          # проверить активные копии ревью и чистота git-дерева
 agy-vm review --clean                                         # удалить временные копии ~/reviews и worktree
 
 # --- Авторизация сервисов и движков внутри VM ---
@@ -266,7 +266,7 @@ agy-vm shell admin                                          # сервисный
 | `/effort xhigh` / `/effort high` | Переключить глубину рассуждений на лету |
 | `/usage` | Остаток 5-часовой и недельной квоты (`Gemini` и `Claude/GPT`) |
 | `/compact` | Сжать историю длинной беседы (после сжатия агент перечитывает `gauntlet/CLAUDE.md`) |
-| `/agents` | Статус сабагентов (`specifier`, `hardener`, `reviewer`) |
+| `/agents` | Статус сабагентов (6 самостоятельных read-only агентов: 5 карточек и `reviewer`; `specifier` и `hardener` вызываются как сабагенты) |
 | `/tasks` | Активные фоновые команды и их логи |
 | `/hooks` | Проверить активность группы хуков `gauntlet` |
 | `/config` | Проверить / переключить `Tool Permission` (`always-proceed` внутри VM) |
@@ -274,7 +274,7 @@ agy-vm shell admin                                          # сервисный
 
 > [!NOTE]
 > **Постоянная защита от `Model unavailable` (`unexpected EOF` на 60s) и переносимость на другой Mac:**
-> 1. **Глобальное правило чанков (`~/.gemini/GEMINI.md` на Mac и у `agy-coord` / `agy-exec`):** во всех сессиях `agy` автоматически действует лимит `<= 120` строк на один вызов `write_to_file` / `replace_file_content` (запас до 60-секундного серверного таймаута шлюза CloudCode).
+> 1. **Глобальное правило чанков (`~/.gemini/GEMINI.md` на Mac и у `agy-coord` / `agy-exec`, решение 2.14):** во всех сессиях `agy` автоматически действует лимит `<= 100` строк на один вызов `write_file` / `edit_file` (и `write_to_file` / `replace_file_content` в IDE/SDK), дописывание частями по `60–100` строк.
 > 2. **Параллелизм строго через `host.properties`, а не `~/.gradle/gradle.properties`:** ключи `gauntlet.gherkinShards` и `gauntlet.pitThreads` удаляются из `~/.gradle/gradle.properties` (иначе при переносе на компьютер с другим объёмом RAM они перебьют авторасчёт и вызовут OOM). Профиль вычисляется автоматически через `gauntlet/hooks/host_sizing.py` в `~/.config/gauntlet/host.properties`.
 > 3. **Постоянный TCP KeepAlive (25 с):** прописан внутри VM (`/etc/sysctl.d/99-keepalive.conf`, `probes=5`) и на самом Mac (`/Library/LaunchDaemons/com.local.tcpkeepalive.plist`, применяется сам после каждой перезагрузки).
 > 4. **Передача многострочных скриптов в VM:** в установочных скриптах многострочный Python/Bash подаётся только через `stdin` (`sudo -u <user> -H python3 - <<'EOF'`), без `sudo -iu <user> python3 -c '...'`.

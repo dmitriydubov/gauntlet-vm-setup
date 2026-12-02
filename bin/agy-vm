@@ -637,7 +637,11 @@ PLAN
     fi
 
     if [ -f \"\$COORD_DIR/gauntlet/adapters/antigravity/agy_hooks.py\" ]; then
-      env -u GAUNTLET_GUARD python3 -I \"\$COORD_DIR/gauntlet/adapters/antigravity/agy_hooks.py\" selftest \"\$COORD_DIR\"
+      if [ -d \"\$COORD_DIR/gauntlet/adapters/antigravity/project\" ]; then
+        env -u GAUNTLET_GUARD python3 -I \"\$COORD_DIR/gauntlet/adapters/antigravity/agy_hooks.py\" verify \"\$COORD_DIR\"
+      else
+        env -u GAUNTLET_GUARD python3 -I \"\$COORD_DIR/gauntlet/adapters/antigravity/agy_hooks.py\" selftest \"\$COORD_DIR\"
+      fi
     fi
     if [ -f \"\$COORD_DIR/.agents/hooks.json\" ]; then
       echo 'Проверка /hooks в coordinator:'
@@ -707,7 +711,11 @@ GW_EOF
     fi
 
     if [ -f \"\$MAIN_DIR/gauntlet/adapters/antigravity/agy_hooks.py\" ]; then
-      env -u GAUNTLET_GUARD python3 -I \"\$MAIN_DIR/gauntlet/adapters/antigravity/agy_hooks.py\" selftest \"\$MAIN_DIR\"
+      if [ -d \"\$MAIN_DIR/gauntlet/adapters/antigravity/project\" ]; then
+        env -u GAUNTLET_GUARD python3 -I \"\$MAIN_DIR/gauntlet/adapters/antigravity/agy_hooks.py\" verify \"\$MAIN_DIR\"
+      else
+        env -u GAUNTLET_GUARD python3 -I \"\$MAIN_DIR/gauntlet/adapters/antigravity/agy_hooks.py\" selftest \"\$MAIN_DIR\"
+      fi
     fi
     if [ -f \"\$MAIN_DIR/.agents/hooks.json\" ]; then
       echo 'Проверка /hooks в main:'
@@ -936,7 +944,7 @@ claude_coord_prompt_template() {
 
 ## 1. Цикл одной задачи
 1. Владелец сообщает о закрытии предыдущего шага: проверь merge (`gh pr view <N> --json state,mergedAt,mergeCommit`), выполни `git fetch origin`, запиши итог шага в `{plan_file}` (PR, что вошло, остатки/открытые вопросы).
-2. Выдай в чат задачу для Jira простым языком (Тема / Описание с критериями приёмки / Трудозатраты). Если `subagents.route=ask`, этим же сообщением спроси владельца о маршруте read-only карточек (`свои` через `checker`, внешний `codex` / `grok` либо режим Турбо при доступном `turbo: grok …, ask` по `gauntlet/subagents.md`, раздел 5) и дождись ответа.
+2. Выдай в чат задачу для Jira простым языком (Тема / Описание с критериями приёмки / Трудозатраты). Если `subagents.route=ask`, этим же сообщением спроси владельца о маршруте read-only карточек (`свои` через `checker`, внешний `codex` / `grok` / `agy` либо режим Турбо при доступном `turbo: grok …, ask` по `gauntlet/subagents.md`, раздел 5) и дождись ответа.
 3. Проведи пред-проверку 4.1–4.4 (раздел 2 ниже), сохрани сводку в `{plan_dir}/precheck/step-<N>.md`. Если меняются объём или оценка — выдай дополнение и вопросы нумерованным списком с рекомендацией.
 4. Дай рекомендацию модели и уровня effort для сессии шага с обоснованием; решает владелец.
 5. Собери промпт исполнителя по приложению D метода (ветка, все 8 строк «Параметров сессии» включая класс риска шага с причиной, маршрут ревьюера и решение `Турбо: on (grok, reviewer=on) | off`, задача, факты пред-проверки с пометками, черновик Gherkin, таблица решений, цели unit-тестов, «вне задачи»), сохрани в `{plan_dir}/precheck/step-<N>-prompt.md` и **выведи готовый промпт целиком одним блоком кода прямо в чат** (для ручной вставки владельцем в пустое окно исполнителя — без `$(cat ...)` и без передачи файла промпта аргументом CLI) вместе с чистой командой запуска пустого окна на Mac:
@@ -947,11 +955,11 @@ claude_coord_prompt_template() {
 6. Контроль PR: проверяй `gh pr checks <N>` и `gh pr view <N> --comments`. Замечания внешнего ревьюера разбирает сессия шага (ответ «Ответ Claude Code на комментарий <ревьюер>»); спорные — проверь карточкой 4.6. Не больше двух раундов замечаний (`дефект` vs `правило`), счёт раундов — в плане.
 7. После мержа: выполни `git fetch origin && git worktree add ../verify origin/<основная>` (вне рабочей копии координатора), прогони `python3 -B "$(git rev-parse --show-toplevel)/gauntlet/hooks/stop_gate.py" --run-logged gauntlet --log /tmp/gauntlet-post-merge.log --timeout 0` в модулях (`{modules_str}`, Docker поднят), занеси строки `> Task …`, итог прогона и сверку кода против PR/спецификации в `{plan_file}`, затем удали worktree (`git worktree remove ../verify`).
 
-## 2. Пред-проверка (4.1–4.4, по классу риска 4.16.0, и режим Турбо) и приёмка отчётов
+## 2. Пред-проверка (4.1–4.4, по классу риска 4.17.0, и режим Турбо) и приёмка отчётов
 - Определи класс риска шага (`gauntlet/subagents.md`, п. 2.6; метод, §8.3): «низкий» (правки без смены контрактов, транзакций, конкурентности и версий — одна объединённая карточка `checker` с `symbol_map.py` и критиком), «обычный» или «высокий» (`4.1` карта кода с `symbol_map.py`, `4.2` сверка фреймворка, `4.3` критик дизайна и таблицы решений, `4.4` опровергатель несущих утверждений без выводов первого исполнителя). Карточку `4.2` не запускают для утверждений, покрытых `VALID`-записями `docs_registry.py --verify` (`./gradlew dependencies`). Передай класс риска шага с причиной в промпт исполнителя (приложение D) и для `reviewer`.
 - **Свой маршрут (по умолчанию):** вызывай встроенный инструмент `Agent` с `subagent_type="checker"` (роль `.claude/agents/checker.md`, read-only, читает `gauntlet/config/role-policy.md`, отчёт по `gauntlet/subagents.md`, разделы 1 и 3).
 - **Режим Турбо (`subagents.turbo`, Grok Build >= 1.0.97):** только при `subagents.turbo=on` или явном «да» владельца (`"owner_approved": true` в плане вне репозитория) запускай `python3 -B "$(git rev-parse --show-toplevel)/gauntlet/tools/turbo.py" run --plan <plan.json>`, дождись завершения, проверь `summary.json`, перепроверь каждое «ничего не найдено» и выборочные утверждения по `gauntlet/subagents.md`, раздел 5; непринятые/упавшие пункты и `4.4` при высоком риске доделывай своим `checker`.
-- **Ручной внешний маршрут (`codex` / `grok` по выбору владельца):** запускай по `gauntlet/subagents.md`, раздел 5, в отдельной копии `git worktree add --detach <копия> <ревизия>` (вне репозитория и не в `/tmp`); убедись, что `git -C <копия> status --porcelain` пуст, и удаляй копию только после сверки отчёта.
+- **Ручной внешний маршрут (`codex` / `grok` / `agy` по выбору владельца):** запускай по `gauntlet/subagents.md`, раздел 5, в отдельной копии `git worktree add --detach <копия> <ревизия>` (вне репозитория и не в `/tmp`); для `agy` обязательны `env -u GAUNTLET_GUARD python3 -I gauntlet/adapters/antigravity/agy_hooks.py verify` = `0`, `settings --repo <копия>`, группа `gauntlet` в `agy -p "/hooks" --settings "$SETTINGS"` и двухшаговая приёмка (`agy_card_check.py` + `report_check.py --run --repo <копия>`). Убедись, что `git -C <копия> status --porcelain` пуст, и удаляй копию только после сверки отчёта.
 - **Сверка и приёмка:** сохрани каждый отчёт карточки в `{plan_dir}/precheck/step-<N>/<карточка>.report.md` и проверь механически:
   `python3 -I {report_check_rel} --run {plan_dir}/precheck/step-<N>/<карточка>.report.md` (для внешней копии добавь `--repo <копия>`).
   Дополнительно выборочно перепроверь минимум одно утверждение из каждого отчёта сам; не больше двух возвратов на карточку. В план и промпт шага включай факты только с пометками «доказано (как)», «опровергнуто» или «не проверено».
@@ -985,7 +993,7 @@ grok_coord_prompt_template() {
 6. Контроль PR: проверяй `gh pr checks <N>` и `gh pr view <N> --comments`. Замечания внешнего ревьюера разбирает сессия шага (ответ «Ответ Grok Build на комментарий <ревьюер>»); спорные — проверь карточкой 4.6. Не больше двух раундов замечаний (`дефект` vs `правило`), счёт раундов — в плане.
 7. После мержа: выполни `git fetch origin && git worktree add ../verify origin/<основная>` (вне рабочей копии координатора), прогони `python3 -B "$(git rev-parse --show-toplevel)/gauntlet/hooks/stop_gate.py" --run-logged gauntlet --log /tmp/gauntlet-post-merge.log --timeout 0` в модулях (`{modules_str}`, Docker поднят), занеси строки `> Task …`, итог прогона и сверку кода против PR/спецификации в `{plan_file}`, затем удали worktree (`git worktree remove ../verify`).
 
-## 2. Пред-проверка (4.1–4.4, по классу риска 4.16.0) и приёмка отчётов
+## 2. Пред-проверка (4.1–4.4, по классу риска 4.17.0) и приёмка отчётов
 - **При наличии `.grok/agents/gauntlet-card-*.md`:** вызывай карточки (`gauntlet-card-map`, `gauntlet-card-framework`, `gauntlet-card-critic`, `gauntlet-card-refuter`; при классе риска «низкий» — объединённую карту с `symbol_map.py` и критиком; сверку `4.2` пропускай при `VALID` в `docs_registry.py --verify`) через `spawn_subagent` и жди **всех** через `wait_commands_or_subagents` (`mode: "wait_all"`) или `get_command_or_subagent_output` (`timeout_ms > 0`), обязательно дочитывая хвост при обрезке на 16 000 байт (`[output truncated: …]`).
 - **Если `.grok/agents/gauntlet-card-*.md` нет (или выбран внешний маршрут):** используй внешний read-only маршрут по `subagents.route` (`gauntlet/subagents.md`, раздел 5) в отдельной копии `git worktree add --detach <копия> <ревизия>` (вне репозитория и не в `/tmp`).
 - **Сверка и приёмка:** проверь отчёты (`python3 -I {report_check_rel} --run ...`) и выборочно перепроверь минимум одно утверждение из каждого отчёта сам; не больше двух возвратов на карточку.
@@ -1066,9 +1074,12 @@ if engine in ('agy', 'codex'):
            .replace('<каталог плана>', plan_dir)
     )
     if engine == 'agy' and not had_mod_ph:
-        target = f'в репозитории {repo_slug} ('
-        if target in text:
-            text = text.replace(target, f'в репозитории {repo_slug}, модуль(и): {modules_str} (', 1)
+        target_bt = f'в репозитории `{repo_slug}` ('
+        target_plain = f'в репозитории {repo_slug} ('
+        if target_bt in text:
+            text = text.replace(target_bt, f'в репозитории `{repo_slug}`, модуль(и): {modules_str} (', 1)
+        elif target_plain in text:
+            text = text.replace(target_plain, f'в репозитории {repo_slug}, модуль(и): {modules_str} (', 1)
         else:
             text = f'<!-- модули: {modules_str} -->\n' + text
 elif engine == 'grok':
@@ -1127,25 +1138,33 @@ handoff_rule = (
     f"  - Codex CLI: `agy-vm codex-exec {repo} <id> <branch> [high|xhigh] [model]`\n"
     f"  - Grok Build: `agy-vm grok-exec {repo} <id> <branch> [high|xhigh] [model]`\n"
 )
-gauntlet_416_rule = (
-    "\n\n## Правила Gauntlet 4.16.0 (источники, пред-проверка по риску, режим Турбо, `--run-logged` и параметры сессии)\n"
+gauntlet_417_rule = (
+    "\n\n## Правила Gauntlet 4.17.0 (источники, пред-проверка по риску, адаптер Antigravity / режим Турбо, `--run-logged` и параметры сессии)\n"
     "- **Источники и read-only инструменты:** технологические источники — `gauntlet/SOURCES.md` (`rg -i '<технология>' gauntlet/SOURCES.md`, не читая целиком) "
     "и верифицированный реестр `gauntlet/tools/docs_registry.py` (`--verify`, `--query`); индекс символов, вызовов и точек входа — "
     "`gauntlet/tools/symbol_map.py` (`--endpoints`, `--symbol`, `--callers`). Предметные источники проекта — в `gauntlet/CLAUDE.md` и `gauntlet/REFERENCE.md`, проектные ужесточения ролей — в `gauntlet/config/role-policy.md`.\n"
-    "- **Пред-проверка по риску, режим Турбо и промпт шага (приложение D):** определяй класс риска шага (`низкий` / `обычный` / `высокий` по `gauntlet/subagents.md`, п. 2.6; "
-    "при `низком` — одна карточка `checker` с `symbol_map.py` и критиком; сверку `4.2` опускай при `VALID` в `docs_registry.py --verify`). "
-    "Режим Турбо (`gauntlet/tools/turbo.py`, Grok Build >= `1.0.97`, `subagents.turbo*`): при `ask` вопрос идёт тем же пунктом, что маршрут, а запуск `turbo.py run --plan <plan.json>` "
-    "допускается только при `subagents.turbo=on` или явном «да» владельца (`\"owner_approved\": true`, план вне репозитория; сабагентам guard запуск `turbo.py` и внешних CLI блокирует). "
-    "В промпте шага сохраняй все 8 строк раздела `## Параметры сессии` (включая `Маршрут ревьюера`, строку `Турбо: on (grok, reviewer=on) | off` и класс риска шага с причиной для `reviewer`), "
-    "а гейты запускай через `stop_gate.py --run-logged` с логом вне репозитория.\n"
+    "- **Пред-проверка по риску, маршрут и промпт шага (приложение D):** определяй класс риска шага (`низкий` / `средний` / `высокий` по `gauntlet/subagents.md`, п. 2.6; "
+    "при `низком` — одна объединённая карточка с `symbol_map.py` и критиком; сверку `4.2` опускай при `VALID` в `docs_registry.py --verify`). "
     + (
-        "- **Свежесть статуса хуков `agy`:** проверяй, что `.git/gauntlet-hook/agy-session-status.txt` "
-        "свежий (`<= 10` минут, например `find .git/gauntlet-hook/agy-session-status.txt -mmin -10`); "
+        "В сессии координатора в `agy` (решение 2.15) вызывай агентов карточек (`precheck-mapper`, `precheck-framework`, `precheck-critic`, `precheck-refuter`, `review-repro`) "
+        "через `invoke_subagent` без параметра `Model`, сохраняй отчёт в `<каталог плана>/precheck/step-<N>/<имя>.report.md` и принимай через `report_check.py --run`; "
+        "режим Турбо при координаторе в `agy` в ревизии 4.17.0 выключен (`Турбо: off`). "
+        if engine == 'agy' else
+        "Режим Турбо (`gauntlet/tools/turbo.py`, Grok Build >= `1.0.97`, `subagents.turbo*`): при `ask` вопрос идёт тем же пунктом, что маршрут, а запуск `turbo.py run --plan <plan.json>` "
+        "допускается только при `subagents.turbo=on` или явном «да» владельца (`\"owner_approved\": true`, план вне репозитория; сабагентам guard запуск `turbo.py` и внешних CLI блокирует). "
+        "Внешний маршрут `agy` открыт при `env -u GAUNTLET_GUARD python3 -I gauntlet/adapters/antigravity/agy_hooks.py verify` = `0`, `settings --repo <копия>`, группе `gauntlet` в `agy -p \"/hooks\"` и двухшаговой приёмке (`agy_card_check.py` + `report_check.py`). "
+    )
+    + "В промпте шага сохраняй все 8 строк раздела `## Параметры сессии` (включая `Маршрут ревьюера`, строку `Турбо:` и класс риска шага с причиной для `reviewer`), "
+    "а гейты запускай через `stop_gate.py --run-logged` с логом вне репозитория"
+    + (
+        " (в `agy`: числовой `WaitMsBeforeAsync` не меньше `10000` без ухода в фон + ожидание через `manage_task(status)`, сверка `reviewer` через `report_check.py --reviewer`, лимит правок `<= 100` строк за один вызов `write_file`/`edit_file`).\n"
+        "- **Свежесть статуса хуков `agy`:** проверяй, что `$(git rev-parse --git-path gauntlet-hook)/agy-session-status.txt` "
+        "свежий (`<= 10` минут) и `env -u GAUNTLET_GUARD python3 -I gauntlet/adapters/antigravity/agy_hooks.py verify` возвращает `0`; "
         "если файл отсутствует или старше 10 минут — сообщи владельцу первой строкой.\n"
-        if engine == 'agy' else ""
+        if engine == 'agy' else ".\n"
     )
 )
-text = text.rstrip() + gauntlet_416_rule + handoff_rule
+text = text.rstrip() + gauntlet_417_rule + handoff_rule
 
 with open(dst, 'w', encoding='utf-8') as f:
     f.write(text)
