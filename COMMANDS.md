@@ -3,10 +3,10 @@
 Инфраструктура развёрнута в изолированной Lima VM `agy-gauntlet` (`12 vCPU / 14 GiB RAM`, внутренний `ext4`, нулевой доступ к файлам Mac). Управляющие скрипты на Mac лежат в `~/vm-setup`, команда `agy-vm` доступна из любой папки терминала и работает с любым подключённым репозиторием (`project-a`, `project-b` и др.).
 
 Внутри VM настроены 4 CLI-инструмента с общим кэшем Gradle, Docker (`CgroupDriver=systemd`) и профилем `host.properties`:
-- **Google Antigravity CLI (`agy`)** — основной движок координатора и исполнителя;
-- **Claude Code CLI (`claude 2.1.332`)** — резервный движок координатора и исполнителя;
-- **OpenAI Codex CLI (`codex 0.172.0`)** — внешний read-only маршрут карточек/ревью (`:read-only` без сети) и третий резервный движок координатора/исполнителя (`--no-daemon`);
-- **Grok Build CLI (`grok 1.0.97+` + `bubblewrap`)** — внешний read-only маршрут карточек пред-проверки и ревью, включая параллельный режим Турбо (`gauntlet/tools/turbo.py`).
+- **Google Antigravity CLI (`agy`)** — основной движок координатора и исполнителя шагов набора Gauntlet (`--settings <копия>.settings.json`, без `--add-dir` / `--workspace`);
+- **Claude Code CLI (`claude 2.1.332`)** — второй полноправный движок координатора и исполнителя шагов набора Gauntlet;
+- **OpenAI Codex CLI (`codex 0.172.0`)** — внешний read-only маршрут карточек/ревью (`:read-only` без сети); адаптер Codex в наборе заморожен ревизией `4.18.0` (`codex-coord` и `codex-exec` идут без хуков набора);
+- **Grok Build CLI (`grok 1.0.97+` + `bubblewrap`)** — внешний read-only маршрут карточек пред-проверки и ревью, включая параллельный режим Турбо (`gauntlet/tools/turbo.py`; `grok-coord` и `grok-exec` идут без хуков набора).
 
 ---
 
@@ -41,9 +41,9 @@ agy-vm stop       # корректно погасить VM и освободит
 1. Скопируйте стартовый промпт координатора нужного проекта в буфер обмена Mac:
    ```zsh
    agy-vm prompt                 # если в VM один проект или задан AGY_DEFAULT_REPO
-   agy-vm prompt project-b       # явный выбор проекта (аналогично с --claude или --codex)
+   agy-vm prompt project-b       # явный выбор проекта (аналогично с --claude)
    ```
-2. Откройте сессию координатора (`Gemini 4 Carbon (High)` по умолчанию):
+2. Откройте сессию координатора (`Gemini 4 Carbon (High)` по умолчанию; `agy-vm coord` генерирует `/home/agy-coord/projects/<repo>/coordinator.settings.json`, до входа в `tmux` выполняет `agy_hooks.py verify`, `agy -p "/hooks"` и `agy -p "/permissions" --settings ...`, и запускает `agy` из корня `coordinator` без `--add-dir` / `--workspace`):
    ```zsh
    agy-vm coord                  # проект по умолчанию / единственный в VM
    agy-vm coord project-b        # явный выбор проекта
@@ -52,8 +52,8 @@ agy-vm stop       # корректно погасить VM и освободит
    Координатор пришлёт статус хуков и разрешений и сообщит, что ждёт первую задачу.
    > **Если к задаче нужно приложить файлы с Mac (`.pdf`, `.docx`, `.md`, скриншоты, архивы, в том числе с пробелами и кириллицей):** выполните в соседнем окне Mac `agy-vm put [repo] <file...>` (или `agy-vm put --exec [repo] <file...>` для исполнителя) — файлы побайтово запишутся в `/home/<user>/projects/<repo>/inbox/<basename>` (`0644`), а готовые `@/home/...` пути автоматически скопируются в буфер обмена Mac (`Cmd + V`).
 4. Отправьте описание задачи (или номер шага плана). Координатор:
-   - подготовит карточку задачи для Jira и (при `subagents.route=ask`) спросит маршрут read-only карточек (`свои`, `codex` или `grok`);
-   - после вашего ответа запустит параллельные карточки пред-проверки (`precheck-*`), проверит их и выведет прямо в чат **рекомендацию модели/уровня**, **имя ветки** и **текст готового промпта для ручной пересылки в окно Исполнителя**.
+   - подготовит карточку задачи для Jira и (при `subagents.route=ask`) спросит маршрут read-only карточек;
+   - после вашего ответа проведёт карточки пред-проверки (`precheck-*`), проверит их и выведет прямо в чат **рекомендацию модели/уровня**, **имя ветки** и **текст готового промпта для ручной пересылки в окно Исполнителя**.
 
 ### Как заново открыть или вернуть старую сессию Координатора в VM (все 3 сценария)
 
@@ -63,26 +63,20 @@ agy-vm stop       # корректно погасить VM и освободит
    agy-vm status
    agy-vm coord [repo]          # Antigravity (coord-<repo>)
    agy-vm claude-coord [repo]   # Claude Code (claude-coord-<repo>)
-   agy-vm codex-coord [repo]    # Codex CLI   (codex-coord-<repo>)
-   agy-vm grok-coord [repo]     # Grok Build  (grok-coord-<repo>)
    ```
 
 2. **После `/exit` или перезапуска VM (`agy-vm stop` -> `agy-vm start`):**
-   - **Последняя сессия (`-c`):**
+   - **Последняя сессия (`-c`, с автоматической передачей `--settings coordinator.settings.json` для `agy`):**
      ```zsh
      agy-vm coord [repo] -c
      agy-vm claude-coord [repo] fable max -c
-     agy-vm codex-coord [repo] -c
-     agy-vm grok-coord [repo] -c
      ```
    - **Более старая сессия по ID (`-r <ID>`):**
      ```zsh
      agy-vm coord [repo] -r <ID>
      agy-vm claude-coord [repo] fable max -r <ID>
-     agy-vm codex-coord [repo] -r <ID>
-     agy-vm grok-coord [repo] -r <ID>
      ```
-     *(Либо выберите беседу из интерактивного списка через `/resume` прямо внутри открытого `claude-coord` / `codex-coord`.)*
+     *(Либо выберите беседу из интерактивного списка через `/resume` внутри открытого `claude-coord`.)*
 
 3. **Перенос облачной сессии из `claude.ai/code` в VM (`claude-teleport`):**
    Требуется OAuth-авторизация подписки Claude в контуре координатора (`agy-vm auth claude coord`). Команда подтянет ветки (`git fetch origin --prune`) в `/home/agy-coord/projects/<repo>/coordinator` и откроет `claude --teleport` с координаторским окружением (`GAUNTLET_GUARD=off`, `GAUNTLET_STOP_HOOK=off`, `ORG_GRADLE_PROJECT_publicRepositories=true`) в штатном `tmux` `claude-coord-<repo>` (или в отдельном `claude-tp-<repo>`, если штатный занят):
@@ -97,7 +91,7 @@ agy-vm stop       # корректно погасить VM и освободит
 
 ### Шаг 3. Запустить пустую сессию Исполнителя шага и переслать промпт вручную (Окно терминала №2)
 
-Команды запуска исполнителя (`agy-vm step`, `agy-vm claude-exec`, `agy-vm codex-exec`) **никогда не зашивают промпт при старте** — они только поднимают изолированный `git worktree` на нужной ветке и открывают **чистую интерактивную сессию с пустым полем ввода**, куда вы сами вставляете промпт из окна Координатора (или любой свой промпт для любого подключённого проекта).
+В репозиториях с набором Gauntlet исполнителями шагов служат **только Claude Code (`agy-vm claude-exec`) и Antigravity (`agy-vm step`)** (`codex-exec` и `grok-exec` не имеют хуков набора, Codex заморожен ревизией `4.18.0`). Команды запуска **никогда не зашивают промпт при старте** — они поднимают изолированный `git worktree` на нужной ветке, генерируют `<вне репо>/step-<id>.settings.json` (для `agy`) и открывают **чистую интерактивную сессию с пустым полем ввода**, куда вы сами вставляете промпт из окна Координатора.
 
 Откройте соседнюю вкладку терминала Mac и запустите чистую сессию исполнителя:
 
@@ -139,7 +133,7 @@ agy-vm step project-b m04 task/m04-example high     # пустая сессия 
 
 ---
 
-## Резервные движки (`claude`, `codex`) и внешние read-only маршруты (`codex`, `grok`)
+## Резервный движок (`claude`) и внешние read-only маршруты (`codex`, `grok`, `agy`)
 
 ### 1. Однократная авторизация внутри VM
 ```zsh
@@ -149,7 +143,7 @@ agy-vm auth grok                   # device-code в ~/.grok (или: agy-vm auth
 ```
 
 ### 2. Переключение на резервный движок при исчерпании квоты Gemini
-Все три движка используют общий файл плана `/home/agy-coord/projects/<repo>/plan/plan.md`, а исполнитель так же открывается **с пустым полем ввода** под ручную вставку промпта:
+В репозиториях с набором Gauntlet исполнителями шагов служат **только Claude Code и `agy`** (`codex-exec` и `grok-exec` снимают/не загружают хуки набора — адаптера для них в наборе нет, Codex заморожен ревизией `4.18.0`). Claude Code и `agy` используют общий файл плана `/home/agy-coord/projects/<repo>/plan/plan.md`:
 - **Claude Code CLI:**
   ```zsh
   agy-vm prompt --claude [repo]                       # скопировать промпт координатора под Claude в буфер Mac
@@ -158,18 +152,10 @@ agy-vm auth grok                   # device-code в ~/.grok (или: agy-vm auth
   agy-vm claude-exec [repo] k17 task/k17-ex high      # пустое окно исполнителя (вставить промпт из координатора)
   agy-vm claude-exec [repo] k17 -c                    # вернуться в уже созданный worktree step-k17
   ```
-- **OpenAI Codex CLI** (`--no-daemon`):
-  ```zsh
-  agy-vm prompt --codex [repo]                                # скопировать промпт координатора под Codex
-  agy-vm codex-coord [repo]                                   # пустое окно координатора (вставить через Cmd+V)
-  agy-vm codex-exec [repo] k17 task/k17-ex                    # пустое окно исполнителя на gpt-6.2-sol (high)
-  agy-vm codex-exec [repo] k17 task/k17-ex xhigh gpt-6.2-astra # пустое окно исполнителя на gpt-6.2-astra (xhigh)
-  agy-vm codex-exec [repo] k17 -c                             # вернуться в шаг / продолжить сессию
-  ```
 
 ### 3. Экономия квоты на read-only сабагентах (`codex`, `grok`, `agy` и режим Турбо `turbo.py`)
-- Пишущие роли (`specifier`, `hardener`, основной кодер) всегда исполняются внутри активного движка (`agy`, `claude` или `codex`).
-- Read-only карточки пред-проверки (`precheck-*`) и `reviewer` при `subagents.route=ask` координатор предложит отправить во внешний `codex` (`codex exec --sandbox read-only` без сети и без доверия временной копии), `grok` (`grok --sandbox read-only` через `bwrap`), `agy` (`agy -p --sandbox --settings "$SETTINGS"` при `agy_hooks.py verify` = `0`, двухшаговая приёмка `agy_card_check.py` + `report_check.py`) или параллельный **режим Турбо** (`gauntlet/tools/turbo.py`, Grok Build `1.0.97+`, `subagents.turbo*`: параллельные карточки + второй ревьюер на шаге 7 с приёмкой через `report_check.py`; при координаторе в `agy` в ревизии 4.17.0 — `Турбо: off`, карточки идут через `invoke_subagent` + `report_check.py --run`).
+- Пишущие роли (`specifier`, `hardener`, основной кодер) в репозиториях с набором всегда исполняются внутри активного движка (`agy` или `claude`).
+- Read-only карточки пред-проверки (`precheck-*`) и `reviewer` при `subagents.route=ask` координатор предложит отправить во внешний `codex` (`codex exec --sandbox read-only` без сети и без доверия временной копии), `grok` (`grok --sandbox read-only` через `bwrap`), `agy` (`agy -p --sandbox --settings "$SETTINGS"`, где `SETTINGS` сгенерирован через `agy_hooks.py settings --repo ../pc-*`, при `agy_hooks.py verify` = `0`, двухшаговая приёмка `agy_card_check.py` + `report_check.py`) или параллельный **режим Турбо** (`gauntlet/tools/turbo.py`, Grok Build `1.0.97+`, `subagents.turbo*`: при координаторе в `agy` в ревизии 4.17.0 — `Турбо: off`, карточки идут через `invoke_subagent` + `report_check.py --run`).
 
 ### 4. Независимое внешнее ревью PR (`Fable`, `Opus`, `Astra`, `Grok`) внутри VM
 Подкоманда `agy-vm review` сама выкачивает голову PR и `merge-base` в изолированные read-only `git worktree` внутри `/home/agy-exec/reviews/<engine>-<repo>-pr<N>/{head,base}`, кладёт готовый промпт ревью в буфер обмена Mac и открывает чистую сессию без `GAUNTLET_GUARD=off` и без загрузки недоверенных хуков из ветки PR (работает и для любого `[owner/]repo` без предварительного `agy-vm init`):
@@ -200,10 +186,10 @@ agy-vm stats                                                # снимок CPU/R
 agy-vm top                                                  # мониторинг VM в реальном времени (btop)
 
 # --- Подключение репозитория, обновление и доверие путей ---
-agy-vm init <owner>/project-a                               # клон в оба контура + host.properties + прогрев Gradle
+agy-vm init <owner>/project-a                               # клон в оба контура + host.properties + <копия>.settings.json + прогрев Gradle
 agy-vm init <owner>/project-b                               # подключение любого следующего проекта (сначала дать доступ PAT)
 agy-vm pull [repo|all]                                      # fetch --prune + pull --ff-only в coordinator и main (или all)
-agy-vm trust [repo]                                         # обновить доверие путей (agy, Claude, Codex и Grok)
+agy-vm trust [repo]                                         # обновить доверие путей и сгенерировать <копия>.settings.json вне репо
 
 # --- Передача файлов с Mac внутрь изолированной VM (в ~/projects/<repo>/inbox/ + @пути в pbcopy) ---
 agy-vm put <file...>                                        # в agy-coord (AGY_DEFAULT_REPO или rvl-online) + @/home/... в pbcopy
@@ -213,27 +199,27 @@ agy-vm put --exec [repo] <file...>                          # в контур и
 # --- Генерация стартового промпта Координатора в буфер Mac (Cmd+V) ---
 agy-vm prompt [repo]                                        # для Antigravity (по умолчанию единственный проект или AGY_DEFAULT_REPO)
 agy-vm prompt --claude [repo]                               # для Claude Code CLI (на тот же общий plan.md)
-agy-vm prompt --codex [repo]                                # для OpenAI Codex CLI (на тот же общий plan.md)
-agy-vm prompt --grok [repo]                                 # для Grok Build CLI (на тот же общий plan.md)
+agy-vm prompt --codex [repo]                                # для OpenAI Codex CLI (без хуков набора; Codex заморожен 4.18.0)
+agy-vm prompt --grok [repo]                                 # для Grok Build CLI (без хуков набора)
 
 # --- Координатор серии (открывается пустым окном; стартовый промпт вставляется вручную) ---
-agy-vm coord [repo]                                         # Gemini 4 Carbon (High)
-agy-vm coord [repo] neon xhigh                              # Gemini 4 Neon (XHigh)
-agy-vm coord [repo] -c                                      # продолжить последнюю беседу координатора (-r <ID> по ID)
+agy-vm coord [repo]                                         # Gemini 4 Carbon (High, --settings coordinator.settings.json, без --add-dir)
+agy-vm coord [repo] neon xhigh                              # Gemini 4 Neon (XHigh, --settings coordinator.settings.json)
+agy-vm coord [repo] -c                                      # продолжить последнюю беседу координатора (-r <ID> по ID, с --settings)
 agy-vm claude-coord [repo] [model] [effort] [-c|-r <ID>]    # Координатор в Claude Code CLI
 agy-vm claude-teleport [repo] [session_id|url]              # Перенести облачную сессию координатора из claude.ai/code в VM
-agy-vm codex-coord [repo] [model] [effort] [-c|-r <ID>]     # Координатор в OpenAI Codex CLI
-agy-vm grok-coord [repo] [model] [effort] [-c|-r <ID>]      # Координатор в Grok Build (grok-4.7, xhigh)
+agy-vm codex-coord [repo] [model] [effort] [-c|-r <ID>]     # Codex в coordinator (без хуков набора; заморожен 4.18.0)
+agy-vm grok-coord [repo] [model] [effort] [-c|-r <ID>]      # Grok Build в coordinator (без хуков набора)
 
-# --- Исполнитель шага (всегда открывается пустым окном; промпт шага пересылается вручную) ---
-agy-vm step [repo] <step> <branch> [effort] [model]         # пустая сессия в Antigravity (по умолч. Neon High)
-agy-vm step [repo] <step> -c                                # вернуться в tmux шага / продолжить беседу
+# --- Исполнитель шага (в репозиториях с набором — только step и claude-exec) ---
+agy-vm step [repo] <step> <branch> [effort] [model]         # пустая сессия в Antigravity (--settings step-<id>.settings.json)
+agy-vm step [repo] <step> -c                                # вернуться в tmux шага / продолжить беседу (с --settings)
 agy-vm claude-exec [repo] <step> <branch> [effort] [model]  # пустая сессия в Claude Code CLI (по умолч. Opus High)
 agy-vm claude-exec [repo] <step> -c                         # вернуться в worktree шага в Claude Code
-agy-vm codex-exec [repo] <step> <branch> [effort] [model]   # пустая сессия в Codex CLI (по умолч. gpt-6.2-sol High)
-agy-vm codex-exec [repo] <step> -c                          # вернуться в worktree шага в Codex
-agy-vm grok-exec [repo] <step> <branch> [effort] [model]    # пустая сессия в Grok Build (по умолч. grok-4.7 High)
-agy-vm grok-exec [repo] <step> -c                           # вернуться в worktree шага в Grok Build
+agy-vm codex-exec [repo] <step> <branch> [effort] [model]   # Codex в step-<id> (без хуков набора; заморожен 4.18.0)
+agy-vm codex-exec [repo] <step> -c                          # вернуться в worktree шага в Codex (без хуков набора)
+agy-vm grok-exec [repo] <step> <branch> [effort] [model]    # Grok Build в step-<id> (без хуков набора)
+agy-vm grok-exec [repo] <step> -c                           # вернуться в worktree шага в Grok Build (без хуков набора)
 
 # --- Независимое внешнее ревью PR (изолированные head + merge-base в ~/reviews, read-only) ---
 agy-vm review --fable [owner/]repo <PR> [effort] [model] [-c] # Claude Fable 5.2 (--model fable, effort=high)

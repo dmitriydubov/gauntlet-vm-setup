@@ -355,10 +355,11 @@ chmod 0755 /usr/local/bin/agy-unlock-keyring
 
 cat <<'TRUST_EOF' > /usr/local/bin/agy-trust
 #!/usr/bin/env python3
-"""Register project directories and worktrees in agy, Claude, Codex, and Grok configs."""
+"""Register project directories and worktrees in agy, Claude, Codex, and Grok configs, and emit per-copy <copy>.settings.json."""
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import tomllib
@@ -390,6 +391,7 @@ targets = [projects_real] if os.path.isdir(projects_dir) else []
 plan_dirs = []
 codex_targets = []
 repo_parents = set()
+emitted_settings = 0
 
 if os.path.isdir(projects_dir):
     repos = [filter_repo] if filter_repo else sorted(os.listdir(projects_dir))
@@ -412,6 +414,7 @@ if os.path.isdir(projects_dir):
             main_dir = os.path.join(repo_dir, "main")
             if os.path.isdir(main_dir):
                 codex_targets.append(os.path.realpath(main_dir))
+        live_copy_names = set()
         for sub in sorted(os.listdir(repo_dir)):
             if sub.startswith("."):
                 continue
@@ -419,6 +422,22 @@ if os.path.isdir(projects_dir):
             if os.path.isdir(sub_path):
                 sub_real = os.path.realpath(sub_path)
                 targets.append(sub_real)
+                if os.path.exists(os.path.join(sub_path, ".git")):
+                    live_copy_names.add(sub)
+                    hooks_py = os.path.join(sub_path, "gauntlet", "adapters", "antigravity", "agy_hooks.py")
+                    if os.path.isfile(hooks_py):
+                        r_set = subprocess.run(
+                            [sys.executable, "-I", hooks_py, "settings", "--repo", sub_real],
+                            cwd=sub_real, capture_output=True, text=True,
+                        )
+                        if r_set.returncode == 0 and r_set.stdout.strip():
+                            out_sf = os.path.join(repo_dir, f"{sub}.settings.json")
+                            tmp_sf = f"{out_sf}.tmp"
+                            with open(tmp_sf, "w", encoding="utf-8") as sf:
+                                sf.write(r_set.stdout)
+                            os.chmod(tmp_sf, 0o600)
+                            os.replace(tmp_sf, out_sf)
+                            emitted_settings += 1
                 if user == "agy-exec" and sub.startswith("step-"):
                     codex_targets.append(sub_real)
                 elif user == "agy-exec" and sub == "steps":
@@ -428,6 +447,15 @@ if os.path.isdir(projects_dir):
                             nested_real = os.path.realpath(nested_path)
                             targets.append(nested_real)
                             codex_targets.append(nested_real)
+        # Prune stale <copy>.settings.json for deleted worktrees (coordinator, step-*, pc-*, verify)
+        for entry_fn in sorted(os.listdir(repo_dir)):
+            if entry_fn.endswith(".settings.json"):
+                copy_name = entry_fn[:-len(".settings.json")]
+                if copy_name not in live_copy_names and not os.path.isdir(os.path.join(repo_dir, copy_name)):
+                    try:
+                        os.remove(os.path.join(repo_dir, entry_fn))
+                    except OSError:
+                        pass
 
 added_trust = 0
 for t in targets:
@@ -442,37 +470,7 @@ for pdir in plan_dirs:
         allow.append(rule)
         added_allow += 1
 
-# Refresh strictly absolute per-worktree deny rules (Gauntlet 4.17.0 decision 2.11: relative rules crash agy 1.5.22 sandbox)
-agy_repo_suffixes = [
-    "gauntlet/", ".claude/", ".agents/", ".gemini/", ".grok/", ".codex/", ".qwen/", ".kimi-code/",
-    "CLAUDE.md", "GEMINI.md", "QWEN.md", "AGENTS.md", "AGENTS.override.md",
-    ".qwenignore", ".agentignore", ".aiignore", ".mcp.json",
-    ".github/workflows/gauntlet.yml", ".github/workflows/gauntlet-kit.yml",
-    ".github/workflows/gauntlet-weekly.yml", ".github/workflows/worker-patch.yml", ".gitlab-ci.yml",
-    "CODEOWNERS", ".github/CODEOWNERS", ".gitlab/CODEOWNERS", ".git/",
-]
-all_git_wts = []
-if os.path.isdir(projects_dir):
-    for r_entry in sorted(os.listdir(projects_dir)):
-        if r_entry.startswith("."):
-            continue
-        r_dir = os.path.join(projects_dir, r_entry)
-        if not os.path.isdir(r_dir):
-            continue
-        for s_entry in sorted(os.listdir(r_dir)):
-            if s_entry.startswith("."):
-                continue
-            s_path = os.path.join(r_dir, s_entry)
-            if not os.path.isdir(s_path):
-                continue
-            if os.path.exists(os.path.join(s_path, ".git")):
-                all_git_wts.append(os.path.realpath(s_path))
-            elif s_entry == "steps":
-                for n_entry in sorted(os.listdir(s_path)):
-                    n_path = os.path.join(s_path, n_entry)
-                    if not n_entry.startswith(".") and os.path.isdir(n_path) and os.path.exists(os.path.join(n_path, ".git")):
-                        all_git_wts.append(os.path.realpath(n_path))
-all_git_wts = sorted(set(all_git_wts))
+# Strip any legacy relative path rules from user ~/.gemini/antigravity-cli/settings.json (decision 2.11)
 perm_re = re.compile(r"^([a-z_]+)\((.*)\)$", re.S)
 non_path_acts = {"command", "mcp", "read_url"}
 raw_deny = cfg.setdefault("permissions", {}).setdefault("deny", [])
@@ -487,20 +485,11 @@ for dr in raw_deny:
     if d_act not in non_path_acts:
         if not d_tgt or not os.path.isabs(d_tgt) or d_tgt.startswith("~") or "<" in d_tgt or ">" in d_tgt:
             continue
-        if d_tgt.startswith(projects_real + os.sep) and not any(d_tgt == wt or d_tgt.startswith(wt + os.sep) for wt in all_git_wts):
-            continue
     if dr not in kept_deny:
         kept_deny.append(dr)
-wt_rules = []
-for wt in all_git_wts:
-    wt_c = wt.rstrip(os.sep) or os.sep
-    for sfx in agy_repo_suffixes:
-        wt_rules.append(f"write_file({wt_c}/{sfx})")
-merged_deny = list(wt_rules)
-for dr in kept_deny:
-    if dr not in merged_deny:
-        merged_deny.append(dr)
-cfg["permissions"]["deny"] = merged_deny
+cfg["permissions"]["deny"] = kept_deny
+if user == "agy-coord":
+    cfg.pop("allowNonWorkspaceAccess", None)
 
 tmp = f"{settings_path}.tmp"
 with open(tmp, "w", encoding="utf-8") as f:
@@ -696,7 +685,8 @@ grok_total = len(merged_grok)
 
 print(
     f"[{user}] trustedWorkspaces: +{added_trust} (total={len(trusted)}), "
-    f"plan allow: +{added_allow}, codex projects: +{added_codex} (total={codex_total}), "
+    f"copy settings: {emitted_settings}, plan allow: +{added_allow}, "
+    f"codex projects: +{added_codex} (total={codex_total}), "
     f"grok folders: +{added_grok} (total={grok_total})"
 )
 TRUST_EOF

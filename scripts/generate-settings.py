@@ -316,71 +316,15 @@ def load_json_if_exists(path: str) -> dict:
     return {}
 
 
-AGY_REPO_DENY_SUFFIXES = [
-    "gauntlet/",
-    ".claude/",
-    ".agents/",
-    ".gemini/",
-    ".grok/",
-    ".codex/",
-    ".qwen/",
-    ".kimi-code/",
-    "CLAUDE.md",
-    "GEMINI.md",
-    "QWEN.md",
-    "AGENTS.md",
-    "AGENTS.override.md",
-    ".qwenignore",
-    ".agentignore",
-    ".aiignore",
-    ".mcp.json",
-    ".github/workflows/gauntlet.yml",
-    ".github/workflows/gauntlet-kit.yml",
-    ".github/workflows/gauntlet-weekly.yml",
-    ".github/workflows/worker-patch.yml",
-    ".gitlab-ci.yml",
-    "CODEOWNERS",
-    ".github/CODEOWNERS",
-    ".gitlab/CODEOWNERS",
-    ".git/",
-]
 NON_PATH_ACTIONS = frozenset({"command", "mcp", "read_url"})
 PERMISSION_RULE_RE = re.compile(r"^([a-z_]+)\((.*)\)$", re.S)
 
 
-def discover_git_worktrees(projects_root: str) -> list[str]:
-    roots: list[str] = []
-    if not os.path.isdir(projects_root):
-        return roots
-    for repo in sorted(os.listdir(projects_root)):
-        if repo.startswith("."):
-            continue
-        repo_dir = os.path.join(projects_root, repo)
-        if not os.path.isdir(repo_dir):
-            continue
-        for sub in sorted(os.listdir(repo_dir)):
-            if sub.startswith("."):
-                continue
-            sub_path = os.path.join(repo_dir, sub)
-            if not os.path.isdir(sub_path):
-                continue
-            if os.path.exists(os.path.join(sub_path, ".git")):
-                roots.append(os.path.realpath(sub_path))
-            elif sub == "steps":
-                for nested in sorted(os.listdir(sub_path)):
-                    nested_path = os.path.join(sub_path, nested)
-                    if not nested.startswith(".") and os.path.isdir(nested_path) and os.path.exists(os.path.join(nested_path, ".git")):
-                        roots.append(os.path.realpath(nested_path))
-    return sorted(set(roots))
-
-
-def build_agy_deny(home: str, projects_root: str) -> list[str]:
-    rules: list[str] = []
-    for wt in discover_git_worktrees(projects_root):
-        wt_clean = wt.rstrip(os.sep) or os.sep
-        for sfx in AGY_REPO_DENY_SUFFIXES:
-            rules.append(f"write_file({wt_clean}/{sfx})")
-    rules.extend([
+def build_agy_deny(home: str) -> list[str]:
+    """User-level ~/.gemini/antigravity-cli/settings.json holds only home-level absolute path rules and commands.
+    Per-worktree <REPO>/... deny rules are generated per copy via `agy_hooks.py settings --repo <copy>` and passed
+    with `--settings <outside-repo>/<copy>.settings.json` on every `agy` launch (Gauntlet 4.17.0, decision 2.11)."""
+    rules: list[str] = [
         f"write_file({home}/.gemini/)",
         f"write_file({home}/.agents/)",
         f"write_file({home}/.claude/)",
@@ -394,7 +338,7 @@ def build_agy_deny(home: str, projects_root: str) -> list[str]:
         f"write_file({home}/.gradle/init.gradle.kts)",
         f"write_file({home}/.gradle/init.d/)",
         f"write_file({home}/.env)",
-    ])
+    ]
     rules.extend(f"command({c})" for c in DENY_GIT_GH_CMDS)
     return rules
 
@@ -643,7 +587,7 @@ def main() -> None:
             if prev.startswith(f"write_file({home}/projects/") and prev.endswith("/plan/)") and prev not in agy_allow:
                 agy_allow.append(prev)
 
-    agy_deny = build_agy_deny(home, projects_root)
+    agy_deny = build_agy_deny(home)
     trusted = [w for w in agy_existing.get("trustedWorkspaces", []) if os.path.exists(w)]
     if projects_root not in trusted:
         trusted.append(projects_root)
@@ -653,7 +597,10 @@ def main() -> None:
     agy_cfg["agentMode"] = "accept-edits"
     agy_cfg["toolPermission"] = "always-proceed"
     agy_cfg["enableTerminalSandbox"] = False
-    agy_cfg["allowNonWorkspaceAccess"] = False
+    if role == "exec":
+        agy_cfg["allowNonWorkspaceAccess"] = False
+    else:
+        agy_cfg.pop("allowNonWorkspaceAccess", None)
     agy_cfg["model"] = "Gemini 4 Carbon (High)" if role == "coord" else "Gemini 4 Neon (High)"
     agy_cfg.pop("orchestrator", None)
     agy_cfg["permissions"] = {"allow": agy_allow, "deny": agy_deny}
