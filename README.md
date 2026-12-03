@@ -57,17 +57,10 @@ agy-vm init <owner>/quorum-code          # проект на JDK 25 / Gradle 9.8
 ### Работа с координатором серии (`agy-coord`, в `tmux` + `--remote-control`)
 ```zsh
 # 1. Скопировать готовый промпт координатора нужного проекта прямо в буфер обмена macOS (Cmd+V):
-agy-vm prompt rvl-online            # для Antigravity (или: agy-vm prompt medius / medsi-integration / quorum-code)
+agy-vm prompt rvl-online            # для Antigravity (quorum-code)
 agy-vm prompt --claude <repo>       # стартовый промпт координатора для Claude Code CLI (общий plan.md)
 agy-vm prompt --codex <repo>        # стартовый промпт координатора для Codex CLI (общий plan.md)
 agy-vm prompt --grok <repo>         # стартовый промпт координатора для Grok Build (общий plan.md)
-
-# 2. Открыть или вернуться в tmux-сессию координатора (по умолчанию Gemini 4 Carbon, High):
-agy-vm coord rvl-online             # Gemini 4 Carbon, High
-agy-vm coord medius carbon high     # координатор для medius
-agy-vm coord medsi-integration      # координатор для medsi-integration
-agy-vm coord quorum-code neon xhigh # координатор для quorum-code на Gemini 4 Neon (XHigh)
-```
 
 #### Как заново открыть или вернуть старую сессию Координатора в VM (все 3 сценария)
 1. **Закрыли вкладку терминала на Mac, но VM не гасили (`tmux` жив):** проверьте сессии через `agy-vm status` и вызовите координатора повторно без `-c` (`agy-vm coord [repo]`, `agy-vm claude-coord [repo]`, `agy-vm codex-coord [repo]`, `agy-vm grok-coord [repo]`).
@@ -80,19 +73,8 @@ agy-vm coord quorum-code neon xhigh # координатор для quorum-code 
 > **Исполнители набора Gauntlet и правило пустого старта:** в репозиториях с набором Gauntlet исполнителями шага служат **только Claude Code (`agy-vm claude-exec`) и Antigravity (`agy-vm step`)** — для `codex-exec` и `grok-exec` адаптера в наборе нет (это сессии без хуков `guard` и `Stop`; Codex заморожен ревизией `4.18.0`). Команды запуска всегда открывают чистую интерактивную сессию с пустым полем ввода без передачи промпта аргументом CLI и без `$(cat ...)` (контуры `agy-coord` и `agy-exec` изолированы правами `0700`); для `agy-vm step` автоматически генерируется `/home/agy-exec/projects/<repo>/step-<id>.settings.json` и передаётся `--settings` во все вызовы `agy`, включая `-c`, `-r` и `--conversation`.
 
 ```zsh
-# Новый шаг в выбранном репозитории — штатный режим (Gemini 4 Neon, High):
-agy-vm step rvl-online k17 task/k17-feature high
-agy-vm step medius m04 task/m04-messaging high
-agy-vm step medsi-integration s01 feat/integration high
-agy-vm step quorum-code q01 feat/ui-flow xhigh      # повышенная сложность — XHigh
-
 # Шаг на Gemini 4 Carbon (High):
 agy-vm step <repo> <id> <branch> high carbon
-
-# Мгновенный возврат в уже открытый шаг (присоединяется к живому tmux или запускает agy -c --settings):
-agy-vm step rvl-online k17 -c
-agy-vm step medius m04 -c
-agy-vm step <repo> <id> -r <CONVERSATION_ID>
 ```
 
 ### Передача файлов с Mac внутрь изолированной VM (`agy-vm put`)
