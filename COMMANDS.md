@@ -106,7 +106,11 @@ agy-vm step project-b m04 task/m04-example high     # пустая сессия 
 ```
 
 Дальше внутри открывшегося пустого окна исполнителя:
-1. Скопируйте готовый промпт шага из чата Координатора (или возьмите свой текст задачи), вставьте через `Cmd + V` и нажмите `Enter`.
+1. Возьмите промпт шага из файла, который Координатор сохранил в `~/projects/<repo>/plan/precheck/step-<N>-prompt.md`: выделять длинный промпт мышью в окне Координатора не нужно. Команда на Mac кладёт файл в буфер обмена (пример — шаг 2 проекта `project-a`; если Координатор после ваших ответов выдал промпт повторно, копируйте после этого — файл перезаписан):
+   ```zsh
+   limactl shell --workdir / agy-gauntlet sudo -u agy-coord -H cat /home/agy-coord/projects/project-a/plan/precheck/step-2-prompt.md | LC_CTYPE=UTF-8 pbcopy
+   ```
+   В пустом окне исполнителя вставьте промпт первым сообщением целиком через `Cmd + V` и нажмите `Enter`. Исполнитель файлов Координатора не видит (контуры закрыты правами `0700`), поэтому без вставки он начнёт работу без промпта.
 2. Дождитесь черновика спецификации Gherkin от роли `specifier` — исполнитель остановится на утверждение.
 3. Ответьте `да` (или `1) да 2) ...`). Исполнитель **без промежуточных остановок** закоммитит `spec:`, пройдёт TDD, `hardener` (`mutationGate`), `reviewer`, финальный `./gradlew gauntlet`, запушит ветку и откроет PR.
 
@@ -281,3 +285,23 @@ agy-vm stats
 # (сначала попросить агента сохранить текст в /tmp/report.md)
 limactl shell agy-gauntlet cat /tmp/report.md | pbcopy
 ```
+
+### Текст окна сессии в файл на Mac
+
+`fn` + выделение мышью копирует только видимый экран: историю окна хранит tmux внутри VM (`history-limit 50000`), терминал Mac её не видит. Вся история окна выгружается в файл одной командой, её можно открыть в TextEdit или переслать целиком:
+
+```zsh
+# Окно координатора agy проекта project-a:
+limactl shell --workdir / agy-gauntlet sudo -u agy-coord -H tmux capture-pane -p -J -S - -t coord-project-a > ~/Downloads/coord-project-a.txt
+open -e ~/Downloads/coord-project-a.txt
+
+# Окно исполнителя Claude Code шага s01 проекта project-a:
+limactl shell --workdir / agy-gauntlet sudo -u agy-exec -H tmux capture-pane -p -J -S - -t claude-step-project-a-s01 > ~/Downloads/claude-step-project-a-s01.txt
+```
+
+| Окно | Пользователь | Сессия tmux |
+| :--- | :--- | :--- |
+| Координатор `agy` / Claude Code / Codex / Grok | `agy-coord` | `coord-<repo>` / `claude-coord-<repo>` / `codex-coord-<repo>` / `grok-coord-<repo>` |
+| Исполнитель `agy` / Claude Code / Codex / Grok | `agy-exec` | `step-<repo>-<id>` / `claude-step-<repo>-<id>` / `codex-step-<repo>-<id>` / `grok-step-<repo>-<id>` |
+
+`-S -` — с начала истории, `-J` — склеить строки, перенесённые по ширине окна. Для окон `agy` выгрузка содержит всю беседу; для окон Claude Code — только последний экран: Claude Code перерисовывает окно, и история tmux не копится. Полная беседа Claude Code лежит в журнале сессии внутри VM: `~/.claude/projects/<каталог копии>/<id сессии>.jsonl` пользователя `agy-coord` или `agy-exec`. Список открытых сессий: `limactl shell --workdir / agy-gauntlet sudo -u agy-coord -H tmux ls` (и то же с `agy-exec`). В шапке окна `agy` стоят адрес аккаунта и ссылка удалённого управления (`/remote-control`) — выгрузку не публикуйте как есть.
