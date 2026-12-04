@@ -81,7 +81,7 @@ agy-vm stop       # корректно погасить VM и освободит
 3. **Перенос облачной сессии из `claude.ai/code` в VM (`claude-teleport`):**
    Требуется OAuth-авторизация подписки Claude в контуре координатора (`agy-vm auth claude coord`). Команда подтянет ветки (`git fetch origin --prune`) в `/home/agy-coord/projects/<repo>/coordinator` и откроет `claude --teleport` с координаторским окружением (`GAUNTLET_GUARD=off`, `GAUNTLET_STOP_HOOK=off`, `ORG_GRADLE_PROJECT_publicRepositories=true`) в штатном `tmux` `claude-coord-<repo>` (или в отдельном `claude-tp-<repo>`, если штатный занят):
    ```zsh
-   agy-vm claude-teleport                                                    # интерактивный выбор сессии (AGY_DEFAULT_REPO / rvl-online)
+   agy-vm claude-teleport                                                    # интерактивный выбор сессии (AGY_DEFAULT_REPO или единственный проект в VM)
    agy-vm claude-teleport "https://claude.ai/code/session_01MHdnEqi8zfn11XhuGP4dWX"
    agy-vm claude-teleport [repo] session_01MHdnEqi8zfn11XhuGP4dWX            # явный репозиторий и ID (session_... / cse_...)
    ```
@@ -200,7 +200,7 @@ agy-vm pull [repo|all]                                      # fetch --prune + pu
 agy-vm trust [repo]                                         # обновить доверие путей и сгенерировать <копия>.settings.json вне репо
 
 # --- Передача файлов с Mac внутрь изолированной VM (в ~/projects/<repo>/inbox/ + @пути в pbcopy) ---
-agy-vm put <file...>                                        # в agy-coord (AGY_DEFAULT_REPO или rvl-online) + @/home/... в pbcopy
+agy-vm put <file...>                                        # в agy-coord (AGY_DEFAULT_REPO или единственный проект в VM) + @/home/... в pbcopy
 agy-vm put <repo> <file...>                                 # в /home/agy-coord/projects/<repo>/inbox/ + @/home/... в pbcopy
 agy-vm put --exec [repo] <file...>                          # в контур исполнителя /home/agy-exec/projects/<repo>/inbox/
 
