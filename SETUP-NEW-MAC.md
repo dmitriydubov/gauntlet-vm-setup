@@ -70,14 +70,14 @@ cd ~/vm-setup
 1. Проверит наличие `limactl`, `python3` и `agy` на Mac.
 2. Настроит хостовый Mac:
    - `~/.gemini/antigravity-cli/settings.json` через `scripts/generate-settings.py --host-mac` (`.bak`-копия `0600`, `"toolPermission": "request-review"`, 86 доменов документации, удаление любых относительных путевых правил из `deny`);
-   - глобальный `~/.gemini/GEMINI.md` с анти-таймаут правилом 60s (лимит `<= 100` строк за один вызов `write_file` / `edit_file`, поэтапное дописывание крупных файлов кусками по 60–100 строк).
+   - глобальный `~/.gemini/GEMINI.md` с правилом записи частями (не больше 60 строк и 6 КБ за один вызов `write_file` / `edit_file`, крупный файл — каркас и дописывание в тех же пределах).
 3. Установит постоянный `/Library/LaunchDaemons/com.local.tcpkeepalive.plist` (`net.inet.tcp.keepidle=25000`, `net.inet.tcp.keepintvl=10000`) и сразу применит параметры через `sysctl` (флаг `--skip-keepalive` позволяет пропустить этот шаг).
 4. Создаст симлинк `~/vm-setup/bin/agy-vm -> ~/.local/bin/agy-vm`.
 5. Создаст и запустит VM `agy-gauntlet` из `agy-gauntlet.lima.yaml` (`mounts: []`, `hostLoopback: false`, `forwardAgent: false` — полная изоляция от диска и сети Mac).
 6. Передаст скрипты провижининга в `/usr/local/share/agy-setup` внутри VM и выполнит:
    - `provision-system.sh`: `sysctl` (включая TCP keepalive, `inotify` и отключение немаршрутизируемого IPv6 в `99-gauntlet.conf`), приоритет IPv4 в `/etc/gai.conf`, локальный `agy-ipv4-dns.service` + `options timeout:1 attempts:2` (убирает 4-секундные задержки `AAAA` поверх macOS TUN/VPN), OpenJDK 21 + 25, Node.js 22 LTS + Corepack, Docker Engine (`CgroupDriver=systemd`), `gh`, `btop`, `bubblewrap`, `ripgrep`, `poppler-utils`, `tmux`, `gnome-keyring`, `@xai-official/grok`, `@openai/codex`, изолированных пользователей без `sudo` (`agy-coord`, `agy-exec`, `chmod 0700`) и утилиты `/usr/local/bin/agy-{unlock-keyring,trust,as,card-check}`;
    - `preload-images.sh`: предзагрузка Docker-образов Testcontainers (`postgres`, `rabbitmq`, `ryuk`, `minio`) + проверка `docker pause/unpause` и запуска RabbitMQ на ARM64;
-   - `setup-user.sh coord` и `setup-user.sh exec`: установка нативных `agy` и `claude`, очистка `~/.gradle/gradle.properties` от жёстко зашитых `gauntlet.gherkinShards` / `gauntlet.pitThreads`, генерация пользовательского `~/.gemini/antigravity-cli/settings.json` только с домашними абсолютными правилами (`<HOME>/...`) и `command(...)` без относительных путей (по-копийные `<REPO>/...` правила генерируются вне репо через `agy_hooks.py settings --repo <копия>` и передаются с `--settings`), `"DISABLE_AUTOUPDATER": "1"` и `Edit(...)` в `~/.claude/settings.json`, и запись глобального `~/.gemini/GEMINI.md` (`<= 100` строк за вызов) в обоих контурах.
+   - `setup-user.sh coord` и `setup-user.sh exec`: установка нативных `agy` и `claude`, очистка `~/.gradle/gradle.properties` от жёстко зашитых `gauntlet.gherkinShards` / `gauntlet.pitThreads`, генерация пользовательского `~/.gemini/antigravity-cli/settings.json` только с домашними абсолютными правилами (`<HOME>/...`) и `command(...)` без относительных путей (по-копийные `<REPO>/...` правила генерируются вне репо через `agy_hooks.py settings --repo <копия>` и передаются с `--settings`), `"DISABLE_AUTOUPDATER": "1"` и `Edit(...)` в `~/.claude/settings.json`, и запись глобального `~/.gemini/GEMINI.md` (не больше 60 строк и 6 КБ за вызов) в обоих контурах.
 
 > Если нужно обновить только настройки хостового Mac и симлинк без провижининга VM:
 > ```zsh
@@ -129,14 +129,16 @@ agy-vm status
 
 ---
 
-## 6. Глобальная защита от 60s EOF (`~/.gemini/GEMINI.md` + TCP keepalive)
+## 6. Обрывы связи с моделью: запись частями и TCP keepalive
 
-Шлюз CloudCode и многие VPN-туннели/NAT обрывают соединение (`Model unavailable` / `unexpected EOF`), если в течение 60 секунд нет сетевой активности или модель слишком долго генерирует один гигантский вызов инструмента без отправки токенов. Защита настроена на двух уровнях автоматически скриптами `./bootstrap-mac.sh` и `scripts/setup-user.sh`:
+Пока модель думает над ответом или готовит один крупный вызов инструмента, поток к ней молчит, а прокси и VPN на пути закрывают молчащие соединения (`Model unavailable` / `unexpected EOF`). Причину ищут и устраняют на стороне сети — [COMMANDS.md, «Обрывы `Model unavailable`: проверка пути до модели»](COMMANDS.md#обрывы-model-unavailable-проверка-пути-до-модели). Скрипты `./bootstrap-mac.sh` и `scripts/setup-user.sh` дополнительно настраивают правило записи частями и TCP keepalive:
 
 ### 6.1. Глобальное правило `~/.gemini/GEMINI.md` (Mac + оба контура VM)
-На хостовом Mac (`./bootstrap-mac.sh`) и внутри VM у `agy-coord` / `agy-exec` (`scripts/setup-user.sh`) записывается `~/.gemini/GEMINI.md` (права `0600`) с лимитом `<= 100` строк на один вызов `write_file` / `edit_file` (и `write_to_file` / `replace_file_content` в IDE/SDK) и поэтапным дописыванием крупных файлов кусками по 60–100 строк.
+На хостовом Mac (`./bootstrap-mac.sh`) и внутри VM у `agy-coord` / `agy-exec` (`scripts/setup-user.sh`) записывается `~/.gemini/GEMINI.md` (права `0600`): один вызов `write_file` / `edit_file` (и `write_to_file` / `replace_file_content` в IDE/SDK) — не больше 60 строк и 6 КБ, крупный файл — каркас и дописывание в тех же пределах, после обрыва на записи — до 30 строк и 3 КБ. Правило сокращает самое долгое молчание внутри ответа — генерацию крупного вызова, — но не ожидание первого ответа модели.
 
-### 6.2. Постоянный TCP keepalive (VM + macOS `LaunchDaemon`)
+### 6.2. TCP keepalive (VM + macOS `LaunchDaemon`)
+Системный keepalive на `agy` не действует: Go задаёт keepalive на каждом своём сокете сам (по умолчанию 15 с). Пробы keepalive не несут данных, поэтому прокси или VPN-клиент в режиме TUN отвечает на них сам и свой счётчик простоя не сбрасывает. Настройка оставлена для программ, которые включают keepalive без своих значений.
+
 1. **Внутри VM** параметры прописаны постоянно в `/etc/sysctl.d/99-keepalive.conf`:
    ```ini
    net.ipv4.tcp_keepalive_time = 25
