@@ -32,7 +32,7 @@
 ```zsh
 agy-vm start          # запустить agy-gauntlet (автоматически гасит фоновый lima 'docker', если он запущен)
 agy-vm stop           # остановить agy-gauntlet
-agy-vm status         # статус VM, памяти, Docker, авторизации gh/agy/claude/grok/codex и активных tmux-сессий
+agy-vm status         # статус VM, памяти, Docker, авторизации gh/agy/claude/grok/codex и активных tmux-сессий; [!], если режим agy auto недоступен
 agy-vm stats          # снимок CPU/RAM (Mac + VM), PSI, free -h, топ-15 процессов по RSS и docker stats
 agy-vm top            # мониторинг CPU / RAM / дисков / процессов внутри VM в реальном времени (btop)
 agy-vm pull [repo|all] # подтянуть origin (fetch --prune + pull --ff-only) в coordinator и main (по умолч. rvl-online)
@@ -84,6 +84,10 @@ agy-vm step <repo> <id> <branch> high carbon
 # В контур координатора agy-coord (если 1-й аргумент — файл на Mac, берётся AGY_DEFAULT_REPO=rvl-online):
 agy-vm put ~/Downloads/"ТЗ от заказчика.pdf"
 
+# Вернуться в шаг после /exit или перезапуска VM — полной формой: короткая (agy-vm step quorum-code q02 -c) запустит с effort high
+agy-vm step quorum-code q02 feat/ui-search xhigh gemini-4-neon -c
+
+В окне `agy` до вставки промпта откройте `/config` и выберите в `Agent Mode` пункт `auto`. Если его нет в списке, см. [COMMANDS.md, «Режим `auto` пропал после перезапуска VM»](COMMANDS.md#режим-auto-пропал-после-перезапуска-vm).
 # Несколько файлов и явное имя репозитория:
 agy-vm put medius ~/Downloads/spec.docx ~/Desktop/"Снимок экрана 1.png"
 
