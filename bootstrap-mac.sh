@@ -81,10 +81,10 @@ path = os.path.expanduser("~/.gemini/GEMINI.md")
 header = "# Глобальные технические ограничения стриминга Antigravity CLI"
 block = (
     f"{header}\n"
-    "- Шлюз CloudCode разрывает соединение (`Model unavailable` / `unexpected EOF`), если генерация одного вызова инструмента занимает больше 60 секунд без отправки токенов.\n"
-    "- НИКОГДА не передавай больше 100 строк текста за один вызов `write_file` или `edit_file` (а в IDE/SDK — `write_to_file` / `replace_file_content`).\n"
-    "- При создании нового крупного файла (>100 строк) сначала создай базовый каркас до 100 строк через `write_file`, затем дописывай остальные разделы последовательными вызовами `edit_file` по 60–100 строк.\n"
-    "- При вычитке или редактировании длинных файлов всегда разбивай правки на короткие вызовы `edit_file` (до 60–100 строк каждый); при ошибке `Model unavailable` разбей правку мельче (до 80 строк) и не повторяй тот же крупный вызов.\n"
+    "- Пока модель думает над ответом или готовит один вызов инструмента, поток к ней молчит. Прокси и VPN на пути закрывают молчащие соединения, некоторые — уже через 30–60 секунд; agy показывает это как `Model unavailable` / `unexpected EOF` и повторяет запрос с начала.\n"
+    "- Один вызов `write_file` или `edit_file` (в IDE/SDK — `write_to_file` / `replace_file_content`) — не больше 60 строк и 6 КБ текста. Русский Markdown с таблицами упирается в 6 КБ примерно на 30–40 строках.\n"
+    "- Крупный файл: сначала каркас в тех же пределах, затем дописывай разделы следующими вызовами не больше 60 строк и 6 КБ каждый.\n"
+    "- После `Model unavailable` на записи раздели её мельче — до 30 строк и 3 КБ — и не повторяй тот же вызов.\n"
 )
 
 existed = os.path.exists(path)
@@ -109,7 +109,7 @@ if not existed or new_text != existing:
         f.write(new_text)
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
-    print(f"  Updated: {path} (<= 100 lines per tool call rule)")
+    print(f"  Updated: {path} (<= 60 lines and 6 KB per tool call rule)")
 else:
     os.chmod(path, 0o600)
     print(f"  Already configured: {path}")
