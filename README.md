@@ -32,35 +32,39 @@
 ```zsh
 agy-vm start          # запустить agy-gauntlet (автоматически гасит фоновый lima 'docker', если он запущен)
 agy-vm stop           # остановить agy-gauntlet
-agy-vm status         # статус VM, памяти, Docker, авторизации gh/agy/claude/grok/codex и активных tmux-сессий
+agy-vm status         # статус VM, памяти, Docker, авторизации gh/agy/claude/grok/codex и активных tmux-сессий; [!], если режим agy auto недоступен
 agy-vm stats          # снимок CPU/RAM (Mac + VM), PSI, free -h, топ-15 процессов по RSS и docker stats
 agy-vm top            # мониторинг CPU / RAM / дисков / процессов внутри VM в реальном времени (btop)
-agy-vm pull [repo|all] # подтянуть origin (fetch --prune + pull --ff-only) в coordinator и main (по умолч. rvl-online)
+agy-vm pull [repo|all] # подтянуть origin (fetch --prune + pull --ff-only) в coordinator и main (по умолч. AGY_DEFAULT_REPO или единственный проект в VM)
 ```
 
 ### Мультипроектная инициализация (Gauntlet, Java 21 / 25, Node / TS / Playwright)
-Одна VM `agy-gauntlet` обслуживает несколько независимых репозиториев одновременно (`rvl-online`, `medius`, `medsi-integration`, `quorum-code` и любые другие). Каждый проект хранится в своих каталогах `/home/agy-coord/projects/<repo>/` и `/home/agy-exec/projects/<repo>/`:
+Одна VM `agy-gauntlet` обслуживает несколько независимых репозиториев одновременно (например, `quorum-code` и любые другие). Каждый проект хранится в своих каталогах `/home/agy-coord/projects/<repo>/` и `/home/agy-exec/projects/<repo>/`:
 ```zsh
-agy-vm init <owner>/rvl-online           # клон в оба контура + host.properties (0600) + промпт + прогрев Gradle
-agy-vm init <owner>/medius               # мультимодульный проект (подпроекты без gauntlet.gradle пропускают gauntletInfo)
-agy-vm init <owner>/medsi-integration    # Java / интеграционный проект
-agy-vm init <owner>/quorum-code          # проект на JDK 25 / Gradle 9.8+ + Playwright
+agy-vm init <owner>/<repo>               # клон в оба контура + host.properties (0600) + промпт + прогрев Gradle
+agy-vm init <owner>/quorum-code          # пример: проект на JDK 25 / Gradle 9.8+ + Playwright
 ```
-Если в репозитории присутствует `gauntlet/hooks/host_sizing.py`, команда `agy-vm init` автоматически генерирует `~/.config/gauntlet/host.properties` (`--emit-properties --target-layer user --profile safe`, права `0600`) в обоих контурах (`agy-coord` и `agy-exec`). Прогрев зависимостей Gradle выполняется нефатально (`|| true`), чтобы вспомогательные модули с закрытыми корпоративными репозиториями не прерывали инициализацию.
+Если в репозитории присутствует `gauntlet/hooks/host_sizing.py`, команда `agy-vm init` автоматически генерирует `~/.config/gauntlet/host.properties` (`--emit-properties --target-layer user --profile safe`, права `0600`) в обоих контурах (`agy-coord` и `agy-exec`). Прогрев зависимостей Gradle выполняется нефатально (`|| true`), чтобы вспомогательные модули с закрытыми корпоративными репозиториями не прерывали инициализацию. В мультимодульном проекте подпроекты без `gauntlet.gradle` пропускают `gauntletInfo`.
 
-> **Проект по умолчанию:** если в VM инициализирован **один** репозиторий, его имя можно не указывать (`agy-vm coord`, `agy-vm step s01 ...`). При работе с несколькими проектами передавайте `<repo>` аргументом (`rvl-online`, `medius`, `medsi-integration`, `quorum-code`) или задайте свой проект по умолчанию в `~/.zshrc` / `~/.config/agy-vm/config`:
+> **Проект по умолчанию:** если в VM инициализирован **один** репозиторий, его имя можно не указывать (`agy-vm coord`, `agy-vm step s01 ...`). При работе с несколькими проектами передавайте `<repo>` аргументом (например, `quorum-code`) или задайте свой проект по умолчанию в `~/.zshrc` / `~/.config/agy-vm/config`:
 > ```zsh
 > export AGY_DEFAULT_OWNER="<owner>"
-> export AGY_DEFAULT_REPO="rvl-online"
+> export AGY_DEFAULT_REPO="quorum-code"
 > ```
 
 ### Работа с координатором серии (`agy-coord`, в `tmux` + `--remote-control`)
 ```zsh
 # 1. Скопировать готовый промпт координатора нужного проекта прямо в буфер обмена macOS (Cmd+V):
-agy-vm prompt rvl-online            # для Antigravity (quorum-code)
+agy-vm prompt quorum-code           # для Antigravity
 agy-vm prompt --claude <repo>       # стартовый промпт координатора для Claude Code CLI (общий plan.md)
 agy-vm prompt --codex <repo>        # стартовый промпт координатора для Codex CLI (общий plan.md)
 agy-vm prompt --grok <repo>         # стартовый промпт координатора для Grok Build (общий plan.md)
+
+# 2. Открыть или вернуться в tmux-сессию координатора (по умолчанию Gemini 4 Carbon, High):
+agy-vm coord quorum-code                    # Gemini 4 Carbon, High
+agy-vm coord quorum-code neon xhigh         # Gemini 4 Neon, XHigh
+agy-vm claude-coord quorum-code fable max   # координатор в Claude Code CLI
+```
 
 #### Как заново открыть или вернуть старую сессию Координатора в VM (все 3 сценария)
 1. **Закрыли вкладку терминала на Mac, но VM не гасили (`tmux` жив):** проверьте сессии через `agy-vm status` и вызовите координатора повторно без `-c` (`agy-vm coord [repo]`, `agy-vm claude-coord [repo]`, `agy-vm codex-coord [repo]`, `agy-vm grok-coord [repo]`).
@@ -73,22 +77,30 @@ agy-vm prompt --grok <repo>         # стартовый промпт коорд
 > **Исполнители набора Gauntlet и правило пустого старта:** в репозиториях с набором Gauntlet исполнителями шага служат **только Claude Code (`agy-vm claude-exec`) и Antigravity (`agy-vm step`)** — для `codex-exec` и `grok-exec` адаптера в наборе нет (это сессии без хуков `guard` и `Stop`; Codex заморожен ревизией `4.18.0`). Команды запуска всегда открывают чистую интерактивную сессию с пустым полем ввода без передачи промпта аргументом CLI и без `$(cat ...)` (контуры `agy-coord` и `agy-exec` изолированы правами `0700`); для `agy-vm step` автоматически генерируется `/home/agy-exec/projects/<repo>/step-<id>.settings.json` и передаётся `--settings` во все вызовы `agy`, включая `-c`, `-r` и `--conversation`.
 
 ```zsh
+# Новый шаг — штатный режим (Gemini 4 Neon, High):
+agy-vm step quorum-code q01 feat/ui-flow high
+agy-vm step quorum-code q02 feat/ui-search xhigh                    # повышенная сложность — XHigh
+
 # Шаг на Gemini 4 Carbon (High):
 agy-vm step <repo> <id> <branch> high carbon
+
+# Вернуться в шаг после /exit или перезапуска VM — полной формой: короткая (agy-vm step quorum-code q02 -c) запустит с effort high
+agy-vm step quorum-code q02 feat/ui-search xhigh gemini-4-neon -c
 ```
+В окнах `agy` — и координатора, и шага — до вставки промпта откройте `/config` и выберите в `Agent Mode` пункт `auto`. Если его нет в списке, см. [COMMANDS.md, «Режим `auto` пропал после перезапуска VM»](COMMANDS.md#режим-auto-пропал-после-перезапуска-vm).
 
 ### Передача файлов с Mac внутрь изолированной VM (`agy-vm put`)
 Так как домашний каталог Mac не монтируется в VM (`mounts: []`), для передачи ТЗ, `.pdf`, `.docx`, `.md`, скриншотов и архивов (включая имена с пробелами и кириллицей) используется потоковая подкоманда `agy-vm put`. Она побайтово передаёт файлы через `stdin` под целевым пользователем (`sudo -u agy-coord` или `agy-exec`, права `0644`, проверка `SHA-256`, без временных файлов от чужого `uid`) в `/home/<user>/projects/<repo>/inbox/<basename>` и сразу копирует список `@/home/...` путей в буфер обмена Mac (`pbcopy`) для вставки через `Cmd+V`:
 
 ```zsh
-# В контур координатора agy-coord (если 1-й аргумент — файл на Mac, берётся AGY_DEFAULT_REPO=rvl-online):
+# В контур координатора agy-coord (если 1-й аргумент — файл на Mac, проект — AGY_DEFAULT_REPO или единственный в VM):
 agy-vm put ~/Downloads/"ТЗ от заказчика.pdf"
 
 # Несколько файлов и явное имя репозитория:
-agy-vm put medius ~/Downloads/spec.docx ~/Desktop/"Снимок экрана 1.png"
+agy-vm put quorum-code ~/Downloads/spec.docx ~/Desktop/"Снимок экрана 1.png"
 
 # В контур исполнителя agy-exec (/home/agy-exec/projects/<repo>/inbox/):
-agy-vm put --exec rvl-online ~/Downloads/fixture.zip
+agy-vm put --exec quorum-code ~/Downloads/fixture.zip
 ```
 
 ### Независимое внешнее ревью PR из VM (`agy-vm review`)

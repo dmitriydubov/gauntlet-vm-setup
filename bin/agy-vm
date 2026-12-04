@@ -167,6 +167,18 @@ vm_tty_user() {
   exec limactl shell --tty --workdir / "$VM_NAME" sudo -iu "$target_user" bash -lc "eval \"\$(printf '%s' '${b64}' | base64 -d)\""
 }
 
+# agy 'auto' mode needs unprivileged user namespaces. Lima re-runs the provision block of the instance's own copy of
+# the config on every start: a VM created before agy-gauntlet.lima.yaml set the sysctl gets 1 back after a restart.
+warn_userns_restricted() {
+  local val
+  val="$(limactl shell --workdir / "$VM_NAME" sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true)"
+  [ "$val" = "1" ] || return 0
+  echo "[!] kernel.apparmor_restrict_unprivileged_userns = 1: режим agy 'auto' недоступен, в /config его нет." >&2
+  echo "    Включить сейчас и сохранить на следующие перезапуски VM (COMMANDS.md, «Режим auto пропал»):" >&2
+  echo "    limactl shell --workdir / $VM_NAME sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0" >&2
+  echo "    limactl shell --workdir / $VM_NAME sudo sh -c 'echo \"kernel.apparmor_restrict_unprivileged_userns = 0\" > /etc/sysctl.d/99-zz-userns.conf'" >&2
+}
+
 cmd_start() {
   local docker_st
   docker_st="$(limactl list docker --format '{{.Status}}' 2>/dev/null || true)"
@@ -184,6 +196,7 @@ cmd_start() {
   fi
   vm_exec_user agy-coord '/usr/local/bin/agy-unlock-keyring'
   vm_exec_user agy-exec '/usr/local/bin/agy-unlock-keyring'
+  warn_userns_restricted
   echo "==> VM '$VM_NAME' готова к работе."
 }
 
@@ -455,6 +468,7 @@ cmd_status() {
     echo ""
     echo "=== VM resources & Docker ==="
     limactl shell --workdir / "$VM_NAME" bash -lc 'free -h && echo "---" && (swapon --show | grep -q . && swapon --show || echo "swap: none") && echo "---" && df -h / && echo "---" && sudo docker info --format "Docker {{.ServerVersion}} | CgroupDriver={{.CgroupDriver}} | Containers={{.ContainersRunning}}/{{.Containers}}"'
+    warn_userns_restricted
     for u in agy-coord agy-exec; do
       echo ""
       echo "=== User: $u ==="
@@ -554,7 +568,10 @@ cmd_top() {
 
 cmd_pull() {
   ensure_vm_running
-  local target="${1:-${DEFAULT_REPO:-rvl-online}}"
+  local target="${1:-}"
+  if [ -z "$target" ]; then
+    target="$(resolve_default_repo agy-coord)"
+  fi
   local repos=()
   if [ "$target" = "all" ]; then
     local line
@@ -842,8 +859,8 @@ cmd_put() {
   local repo=""
   local raw_files=()
   if [ -f "$first_exp" ]; then
-    repo="${DEFAULT_REPO:-rvl-online}"
-    repo="${repo##*/}"
+    ensure_vm_running
+    repo="$(resolve_default_repo "$target_user")"
     raw_files=("${pos[@]}")
   else
     if [ -d "$first_exp" ] && [[ "$first_raw" == /* || "$first_raw" == ./* || "$first_raw" == ../* || "$first_raw" == "~/"* ]]; then
@@ -1456,9 +1473,8 @@ parse_claude_teleport_args() {
   CLAUDE_TP_REPO=""
   CLAUDE_TP_SESSION_ID=""
 
-  local default_repo="${AGY_DEFAULT_REPO:-rvl-online}"
-  default_repo="${default_repo##*/}"
-  [ -z "$default_repo" ] && default_repo="rvl-online"
+  # Empty without AGY_DEFAULT_REPO: cmd_claude_teleport resolves the default project once the VM is running.
+  local default_repo="${DEFAULT_REPO##*/}"
 
   if [ $# -gt 2 ]; then
     echo "Ошибка (claude-teleport): лишние аргументы." >&2
@@ -1487,11 +1503,15 @@ parse_claude_teleport_args() {
       return 1
     fi
     CLAUDE_TP_REPO="${arg1##*/}"
+    if [ -z "$CLAUDE_TP_REPO" ]; then
+      echo "Ошибка (claude-teleport): некорректное имя репозитория '${arg1}'." >&2
+      return 1
+    fi
     raw_session="$arg2"
   fi
 
-  if [ -z "$CLAUDE_TP_REPO" ] || [ "$CLAUDE_TP_REPO" = "." ] || [ "$CLAUDE_TP_REPO" = ".." ] || \
-     ! [[ "$CLAUDE_TP_REPO" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  if [ -n "$CLAUDE_TP_REPO" ] && { [ "$CLAUDE_TP_REPO" = "." ] || [ "$CLAUDE_TP_REPO" = ".." ] || \
+     ! [[ "$CLAUDE_TP_REPO" =~ ^[A-Za-z0-9._-]+$ ]]; }; then
     echo "Ошибка (claude-teleport): некорректное имя репозитория '${CLAUDE_TP_REPO}'." >&2
     return 1
   fi
@@ -1578,11 +1598,14 @@ cmd_claude_teleport() {
   local session_id="$CLAUDE_TP_SESSION_ID"
 
   if [ "$dry_run" = "true" ]; then
-    printf 'repo=%s\nsession_id=%s\n' "$repo" "$session_id"
+    printf 'repo=%s\nsession_id=%s\n' "${repo:-(по умолчанию)}" "$session_id"
     return 0
   fi
 
   ensure_vm_running
+  if [ -z "$repo" ]; then
+    repo="$(resolve_default_repo agy-coord)"
+  fi
   warn_other_contour_heavy_build agy-exec
 
   local safe_repo="${repo//[^a-zA-Z0-9_-]/-}"

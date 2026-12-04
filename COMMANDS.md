@@ -48,10 +48,11 @@ agy-vm stop       # корректно погасить VM и освободит
    agy-vm coord                  # проект по умолчанию / единственный в VM
    agy-vm coord project-b        # явный выбор проекта
    ```
-3. В открывшемся пустом окне вставьте промпт через `Cmd + V` и нажмите `Enter`.
+3. Только для `agy`: в открывшемся окне откройте `/config` и выберите в `Agent Mode` пункт `auto` (`Enter`). Координатор запускает карточки сабагентами, и в других режимах их команды вне разрешённого списка ждут вашего подтверждения, а через 60 с отклоняются. Если `auto` в списке нет — раздел [«Режим `auto` пропал после перезапуска VM»](#режим-auto-пропал-после-перезапуска-vm).
+4. Вставьте промпт через `Cmd + V` и нажмите `Enter`.
    Координатор пришлёт статус хуков и разрешений и сообщит, что ждёт первую задачу.
    > **Если к задаче нужно приложить файлы с Mac (`.pdf`, `.docx`, `.md`, скриншоты, архивы, в том числе с пробелами и кириллицей):** выполните в соседнем окне Mac `agy-vm put [repo] <file...>` (или `agy-vm put --exec [repo] <file...>` для исполнителя) — файлы побайтово запишутся в `/home/<user>/projects/<repo>/inbox/<basename>` (`0644`), а готовые `@/home/...` пути автоматически скопируются в буфер обмена Mac (`Cmd + V`).
-4. Отправьте описание задачи (или номер шага плана). Координатор:
+5. Отправьте описание задачи (или номер шага плана). Координатор:
    - подготовит карточку задачи для Jira и (при `subagents.route=ask`) спросит маршрут read-only карточек;
    - после вашего ответа проведёт карточки пред-проверки (`precheck-*`), проверит их и выведет прямо в чат **рекомендацию модели/уровня**, **имя ветки** и **текст готового промпта для ручной пересылки в окно Исполнителя**.
 
@@ -81,7 +82,7 @@ agy-vm stop       # корректно погасить VM и освободит
 3. **Перенос облачной сессии из `claude.ai/code` в VM (`claude-teleport`):**
    Требуется OAuth-авторизация подписки Claude в контуре координатора (`agy-vm auth claude coord`). Команда подтянет ветки (`git fetch origin --prune`) в `/home/agy-coord/projects/<repo>/coordinator` и откроет `claude --teleport` с координаторским окружением (`GAUNTLET_GUARD=off`, `GAUNTLET_STOP_HOOK=off`, `ORG_GRADLE_PROJECT_publicRepositories=true`) в штатном `tmux` `claude-coord-<repo>` (или в отдельном `claude-tp-<repo>`, если штатный занят):
    ```zsh
-   agy-vm claude-teleport                                                    # интерактивный выбор сессии (AGY_DEFAULT_REPO / rvl-online)
+   agy-vm claude-teleport                                                    # интерактивный выбор сессии (AGY_DEFAULT_REPO или единственный проект в VM)
    agy-vm claude-teleport "https://claude.ai/code/session_01MHdnEqi8zfn11XhuGP4dWX"
    agy-vm claude-teleport [repo] session_01MHdnEqi8zfn11XhuGP4dWX            # явный репозиторий и ID (session_... / cse_...)
    ```
@@ -103,16 +104,20 @@ agy-vm step s01 task/s01-example high carbon        # на Gemini 4 Carbon (High
 
 # Конкретный проект при работе с несколькими репозиториями (указывается первым аргументом):
 agy-vm step project-b m04 task/m04-example high     # пустая сессия исполнителя в репозитории project-b
+
+# Вернуться в шаг после /exit или перезапуска VM — полной формой: короткая (agy-vm step s01 -c) запустит с effort high
+agy-vm step s01 task/s01-example xhigh gemini-4-neon -c
 ```
 
 Дальше внутри открывшегося пустого окна исполнителя:
-1. Возьмите промпт шага из файла, который Координатор сохранил в `~/projects/<repo>/plan/precheck/step-<N>-prompt.md`: выделять длинный промпт мышью в окне Координатора не нужно. Команда на Mac кладёт файл в буфер обмена (пример — шаг 2 проекта `project-a`; если Координатор после ваших ответов выдал промпт повторно, копируйте после этого — файл перезаписан):
+1. Только для `agy`: до вставки промпта откройте `/config` и выберите в `Agent Mode` пункт `auto` (`Enter`), проверьте отметку `auto (current)`. В `default` каждая правка файла и команда вне разрешённого списка ждут вашего подтверждения, а запрос фонового сабагента (`specifier`, `hardener`) через 60 с отклоняется (`timed out waiting for user response after 60s`). Если `auto` в списке нет, а внизу предупреждение `'auto' mode unavailable: AppArmor restricts unprivileged user namespaces`, выполните команды из раздела [«Режим `auto` пропал после перезапуска VM»](#режим-auto-пропал-после-перезапуска-vm).
+2. Возьмите промпт шага из файла, который Координатор сохранил в `~/projects/<repo>/plan/precheck/step-<N>-prompt.md`: выделять длинный промпт мышью в окне Координатора не нужно. Команда на Mac кладёт файл в буфер обмена (пример — шаг 2 проекта `project-a`; если Координатор после ваших ответов выдал промпт повторно, копируйте после этого — файл перезаписан):
    ```zsh
    limactl shell --workdir / agy-gauntlet sudo -u agy-coord -H cat /home/agy-coord/projects/project-a/plan/precheck/step-2-prompt.md | LC_CTYPE=UTF-8 pbcopy
    ```
    В пустом окне исполнителя вставьте промпт первым сообщением целиком через `Cmd + V` и нажмите `Enter`. Исполнитель файлов Координатора не видит (контуры закрыты правами `0700`), поэтому без вставки он начнёт работу без промпта.
-2. Дождитесь черновика спецификации Gherkin от роли `specifier` — исполнитель остановится на утверждение.
-3. Ответьте `да` (или `1) да 2) ...`). Исполнитель **без промежуточных остановок** закоммитит `spec:`, пройдёт TDD, `hardener` (`mutationGate`), `reviewer`, финальный `./gradlew gauntlet`, запушит ветку и откроет PR.
+3. Дождитесь черновика спецификации Gherkin от роли `specifier` — исполнитель остановится на утверждение.
+4. Ответьте `да` (или `1) да 2) ...`). Исполнитель **без промежуточных остановок** закоммитит `spec:`, пройдёт TDD, `hardener` (`mutationGate`), `reviewer`, финальный `./gradlew gauntlet`, запушит ветку и откроет PR.
 
 ---
 
@@ -196,7 +201,7 @@ agy-vm pull [repo|all]                                      # fetch --prune + pu
 agy-vm trust [repo]                                         # обновить доверие путей и сгенерировать <копия>.settings.json вне репо
 
 # --- Передача файлов с Mac внутрь изолированной VM (в ~/projects/<repo>/inbox/ + @пути в pbcopy) ---
-agy-vm put <file...>                                        # в agy-coord (AGY_DEFAULT_REPO или rvl-online) + @/home/... в pbcopy
+agy-vm put <file...>                                        # в agy-coord (AGY_DEFAULT_REPO или единственный проект в VM) + @/home/... в pbcopy
 agy-vm put <repo> <file...>                                 # в /home/agy-coord/projects/<repo>/inbox/ + @/home/... в pbcopy
 agy-vm put --exec [repo] <file...>                          # в контур исполнителя /home/agy-exec/projects/<repo>/inbox/
 
@@ -217,7 +222,8 @@ agy-vm grok-coord [repo] [model] [effort] [-c|-r <ID>]      # Grok Build в coor
 
 # --- Исполнитель шага (в репозиториях с набором — только step и claude-exec) ---
 agy-vm step [repo] <step> <branch> [effort] [model]         # пустая сессия в Antigravity (--settings step-<id>.settings.json)
-agy-vm step [repo] <step> -c                                # вернуться в tmux шага / продолжить беседу (с --settings)
+agy-vm step [repo] <step> -c                                # вернуться в tmux шага / продолжить беседу (с --settings; effort high)
+agy-vm step [repo] <step> <branch> xhigh gemini-4-neon -c   # то же с сохранением XHigh
 agy-vm claude-exec [repo] <step> <branch> [effort] [model]  # пустая сессия в Claude Code CLI (по умолч. Opus High)
 agy-vm claude-exec [repo] <step> -c                         # вернуться в worktree шага в Claude Code
 agy-vm codex-exec [repo] <step> <branch> [effort] [model]   # Codex в step-<id> (без хуков набора; заморожен 4.18.0)
@@ -259,7 +265,7 @@ agy-vm shell admin                                          # сервисный
 | `/agents` | Статус сабагентов (6 самостоятельных read-only агентов: 5 карточек и `reviewer`; `specifier` и `hardener` вызываются как сабагенты) |
 | `/tasks` | Активные фоновые команды и их логи |
 | `/hooks` | Проверить активность группы хуков `gauntlet` |
-| `/config` | Проверить / переключить `Tool Permission` (`always-proceed` внутри VM) |
+| `/config` | `Agent Mode` = `auto` в начале каждой сессии `agy` — координатора и шага (нет пункта — раздел [«Режим `auto` пропал после перезапуска VM»](#режим-auto-пропал-после-перезапуска-vm)); `Tool Permission` (`always-proceed` внутри VM) |
 | `/exit` (или `Ctrl + D`) | Корректный выход с сохранением `CONVERSATION_ID` |
 
 > [!NOTE]
@@ -268,8 +274,31 @@ agy-vm shell admin                                          # сервисный
 > 2. **Параллелизм строго через `host.properties`, а не `~/.gradle/gradle.properties`:** ключи `gauntlet.gherkinShards` и `gauntlet.pitThreads` удаляются из `~/.gradle/gradle.properties` (иначе при переносе на компьютер с другим объёмом RAM они перебьют авторасчёт и вызовут OOM). Профиль вычисляется автоматически через `gauntlet/hooks/host_sizing.py` в `~/.config/gauntlet/host.properties`.
 > 3. **Постоянный TCP KeepAlive (25 с):** прописан внутри VM (`/etc/sysctl.d/99-keepalive.conf`, `probes=5`) и на самом Mac (`/Library/LaunchDaemons/com.local.tcpkeepalive.plist`, применяется сам после каждой перезагрузки).
 > 4. **Передача многострочных скриптов в VM:** в установочных скриптах многострочный Python/Bash подаётся только через `stdin` (`sudo -u <user> -H python3 - <<'EOF'`), без `sudo -iu <user> python3 -c '...'`.
-> 5. **Порог автосжатия — 25 % окна (`AGY_CLI_AUTO_COMPACT_OVERRIDE="25%"` в `~/.agy_env`).** Окно Gemini 4 Carbon — около 1 млн токенов, при прежних `80%` agy сжимал беседу только около 840 тыс. Координатор, который ведёт серию шагов, дорастал до ~500 тыс. токенов, и запрос к модели с таким контекстом обрывался на шлюзе (`There was a network issue connecting to the server` / `Model unavailable`). При 25 % сжатие идёт около 260 тыс.; план, решения и отчёты карточек лежат в файлах, координатор их перечитывает. Текущий размер и порог показывает `/context`. Порог читается при старте `agy`: после правки `~/.agy_env` перезапустите сессию с `-c` (`agy-vm coord <repo> carbon high -c`) — беседа продолжится.
+> 5. **Порог автосжатия — 25 % окна (`AGY_CLI_AUTO_COMPACT_OVERRIDE="25%"` в `~/.agy_env`).** Окно Gemini 4 Carbon — около 1 млн токенов, при прежних `80%` agy сжимал беседу только около 840 тыс. Координатор, который ведёт серию шагов, дорастал до ~500 тыс. токенов, и запрос к модели с таким контекстом обрывался на шлюзе (`There was a network issue connecting to the server` / `Model unavailable`). При 25 % сжатие идёт около 260 тыс.; план, решения и отчёты карточек лежат в файлах, координатор их перечитывает. Текущий размер и порог показывает `/context`. Порог читается при старте `agy` из окружения сессии tmux, а не из `~/.agy_env` напрямую: уже запущенный tmux-сервер пользователя хранит значение со своего старта. Поэтому после правки `~/.agy_env` обновите и его — `tmux set-environment -g AGY_CLI_AUTO_COMPACT_OVERRIDE 25%` под `agy-coord` и `agy-exec` (новые серверы берут значение из `update-environment` в `~/.tmux.conf`), — затем перезапустите сессию с `-c` (`agy-vm coord <repo> carbon high -c`): беседа продолжится. Проверка — `/context`: «Auto-compact at … (overridden by AGY_CLI_AUTO_COMPACT_OVERRIDE=25%)».
 > 6. Если всё же мелькнул баннер `network issue` / `Model unavailable`, не ждите 9 ретраев и не пишите голое `продолжай`: нажмите **`Esc`**, выполните `/compact` и напишите: `Связь с моделью оборвалась. Продолжай с места остановки; файлы пиши частями — не больше 60 строк и 6 КБ за вызов.` Предел в КБ нужен, потому что 100 длинных строк Markdown (промпт шага, отчёт карточки) генерируются дольше 60 с.
+
+### Режим `auto` пропал после перезапуска VM
+
+Признак: в `/config` в `Agent Mode` нет пункта `auto`, внизу предупреждение `Warning: 'auto' mode unavailable: AppArmor restricts unprivileged user namespaces (kernel.apparmor_restrict_unprivileged_userns = 1 …)`. Сессия остаётся в `default`: правки файлов и команды вне разрешённого списка ждут подтверждения, запросы фоновых сабагентов через 60 с отклоняются. `agy-vm start` и `agy-vm status` предупреждают об этом строкой `[!] kernel.apparmor_restrict_unprivileged_userns = 1`.
+
+Причина: Lima при каждом старте VM выполняет блок `provision` из копии конфига, сохранённой при создании VM (`~/.lima/agy-gauntlet/lima.yaml`). Строка `kernel.apparmor_restrict_unprivileged_userns = 0` появилась в `agy-gauntlet.lima.yaml` 2 декабря 2026 года. У VM, созданной раньше, старт переписывает `/etc/sysctl.d/99-agy.conf` без неё, и значение возвращается к `1`.
+
+На Mac:
+```zsh
+# 1. Проверить: 1 — режим auto недоступен, 0 — доступен
+limactl shell --workdir / agy-gauntlet sysctl kernel.apparmor_restrict_unprivileged_userns
+
+# 2. Включить сейчас
+limactl shell --workdir / agy-gauntlet sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+# 3. Сохранить на следующие перезапуски VM: этот файл Lima не переписывает
+limactl shell --workdir / agy-gauntlet sudo sh -c 'echo "kernel.apparmor_restrict_unprivileged_userns = 0" > /etc/sysctl.d/99-zz-userns.conf'
+
+# 4. Узнать причину у своей VM: 0 — копия конфига старая, без строки userns
+grep -c apparmor_restrict ~/.lima/agy-gauntlet/lima.yaml
+```
+
+Затем в каждом открытом окне `agy` — и координатора, и шага — нажмите `Esc`, откройте `/config` и выберите в `Agent Mode` пункт `auto`. После команды 2 пункт появляется сразу, перезапускать `agy` не нужно.
 
 ---
 
